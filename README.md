@@ -1,4 +1,4 @@
-# Financial Document Processing — Phases 1 to 3
+# Financial Document Processing — Phases 1 to 3 and the API
 
 - **Phase 1 (ingestion, `ingestion/`, `main.py`):** validates a customer-submitted PDF,
   inspects and classifies every page, extracts the best available page image and any native
@@ -12,6 +12,9 @@
   spreading template from the extracted figures, keeping every template formula, and adds a
   Sources sheet (where each number came from) and a Review sheet (checks and open items).
   See [Phase 3](#phase-3--filling-the-spreadsheet-template).
+- **REST API (`api/`, `run_api.py`):** FastAPI service for client applications: upload several
+  PDFs, run the extraction as a background job, download the filled spreadsheet.
+  See [REST API](#rest-api).
 
 ## Run the complete pipeline
 
@@ -213,9 +216,10 @@ All are commercially compatible. Have legal review the bundled notices before di
 python -m pytest -q
 ```
 
-There are 134 tests: 37 for Phase 1, 46 for the Gemini pipeline (`test_extraction.py`), 35
+There are 147 tests: 37 for Phase 1, 46 for the Gemini pipeline (`test_extraction.py`), 35
 for fiscal years, units and multi-document cases (`test_case.py`), 13 for the spreadsheet
-(`test_spreadsheet.py`) and 3 for the benchmark scorer (`test_benchmark.py`). Synthetic fixtures are generated on the
+(`test_spreadsheet.py`), 13 for the REST API (`test_api.py`) and 3 for the benchmark scorer
+(`test_benchmark.py`). Synthetic fixtures are generated on the
 fly, and the benchmark samples in `samples/` are processed by the full pipeline and
 cross-checked with pypdf. Phase 2 tests use a fake Gemini client, so nothing is sent to an
 external API.
@@ -535,6 +539,9 @@ code path. Their code is in the git history (commit `bc6d1d2`).
 | python-dotenv | BSD-3-Clause |
 | pydantic (installed by google-genai) | MIT |
 | PP-LCNet_x1_0_doc_ori model weights | Apache-2.0 |
+| fastapi, starlette (API) | MIT |
+| uvicorn (API server) | BSD-3-Clause |
+| python-multipart (API uploads) | Apache-2.0 |
 
 ## Phase 2 status and limitations
 
@@ -639,3 +646,84 @@ software amortisation.
 **Library.** openpyxl (MIT) edits the template in place without Excel. It does not calculate
 formulas; the workbook is flagged to recalculate fully when opened.
 
+---
+
+# REST API
+
+A FastAPI service over the three phases, for client applications.
+
+```bash
+# .env: API_KEYS=<one or more keys, comma-separated> (and GEMINI_API_KEY for the extraction)
+python run_api.py                         # http://127.0.0.1:8000
+python run_api.py --host 0.0.0.0 --port 8080
+```
+
+Interactive documentation: `/docs` (Swagger UI) and `/redoc`; the OpenAPI document is at
+`/openapi.json`, from which client SDKs can be generated.
+
+## Flow
+
+```bash
+KEY="X-API-Key: <key>"
+
+# 1. Ingest: upload all of a customer's PDFs in one request (Phase 1, answered when done)
+curl -H "$KEY" -F files=@audited_2081_82.pdf -F files=@provisional_2082_83.pdf \
+     http://127.0.0.1:8000/v1/ingestions                     # -> 201 {"ingestion_id": "ing_...", "documents": [...]}
+
+# 2. Extract: one job extracts every document, merges them into one case and fills the template
+curl -H "$KEY" -H "Content-Type: application/json" -d '{"ingestion_id": "ing_..."}' \
+     http://127.0.0.1:8000/v1/extractions                    # -> 202 {"extraction_id": "ext_...", "status": "queued"}
+
+# 3. Poll until status is "succeeded" or "failed" (Retry-After suggests the interval)
+curl -H "$KEY" http://127.0.0.1:8000/v1/extractions/ext_...
+
+# 4. Download the filled spreadsheet
+curl -H "$KEY" -o spread.xlsx http://127.0.0.1:8000/v1/extractions/ext_.../spreadsheet
+```
+
+Steps 1 and 2 can be one call: add `-F extract=true` to the upload.
+
+## Endpoints
+
+| method and path | what it does |
+|---|---|
+| `POST /v1/ingestions` | Upload one or more PDFs (multipart field `files`). Each is checked (PDF signature, size, readable, not encrypted) and ingested. All or nothing: if any file is rejected, the answer is 422 listing each file's reason. The same file uploaded again is the same document (`duplicate: true`), not reprocessed. Optional form fields: `extract=true` starts the extraction, `dry_run=true` plans it without calling the model. |
+| `GET /v1/ingestions/{id}` | The ingestion, its documents and its extraction job. |
+| `POST /v1/extractions` | Start a job (202) for `{"ingestion_id": ...}` or `{"document_ids": [...]}`. Options: `force` (ignore cached pages, costs money), `dry_run` (no model calls), `pages` (one document only). |
+| `GET /v1/extractions/{id}` | Status (`queued`, `running`, `succeeded`, `failed`), stage, per-document progress, the result summary (fiscal years and their source documents, conflicts, warnings, spreadsheet checks, estimated cost) or the error. |
+| `GET /v1/extractions` | Jobs, newest first; filter with `status`; paged with `limit` and `offset`. |
+| `GET /v1/extractions/{id}/spreadsheet` | The filled `.xlsx` (template + Sources + Review sheets). 409 until the job has succeeded. |
+| `GET /v1/extractions/{id}/report` | The Review sheet as JSON: checks of template totals against printed totals, lines not placed, conflicts between documents, notes. |
+| `GET /v1/extractions/{id}/cells` | Every extracted cell with page, row, column, printed text, value, amount and fiscal year. Filters: `document_id`, `fiscal_year`, `statement_type`, `needs_review`, `selected`; paged. |
+| `GET /v1/documents`, `GET /v1/documents/{id}` | Ingested documents and their latest extraction. |
+| `DELETE /v1/documents/{id}` | Delete a document's PDF, images and extraction (409 while a job uses it). |
+| `GET /healthz`, `GET /readyz` | Liveness; readiness (data folder writable, template and orientation model present, Gemini key set; never the key itself). No key needed. |
+
+## Conventions
+
+- **Authentication:** the `X-API-Key` header, compared in constant time against `API_KEYS`.
+  The server refuses to start with no keys unless `API_AUTH_DISABLED=true` (local use only).
+- **Errors:** `application/problem+json` (RFC 9457) with `status`, `detail`, a stable `code`
+  (e.g. `unsupported_media_type`, `file_too_large`, `documents_rejected`, `document_not_found`,
+  `result_not_ready`) and `request_id`. Unexpected errors return a generic message; the detail
+  is in the server log under the same request id.
+- **Request ids:** every response carries `X-Request-ID` (the client's own, if it sent one).
+- **Identifiers are opaque** (`doc_` + SHA-256 prefix, `ing_`/`ext_` + random), so customer names
+  never appear in URLs or access logs. Client file names are kept in the manifest only.
+- **Jobs** run in a thread pool (`API_WORKERS`). Their state is written to disk after every
+  step; jobs unfinished at a restart are marked `failed` with code `interrupted` and can be
+  submitted again: finished pages come from the cache, so a resubmission costs nothing extra.
+  Two jobs never extract the same document at the same time.
+- **Responses under `/v1` are `Cache-Control: no-store`.** Uploads are limited per file
+  (`API_MAX_UPLOAD_MB`) and per request (`API_MAX_FILES`).
+
+Data lives under `API_DATA_DIR` (default `output/api/`, git-ignored): `documents/<id>/` (Phase 1
+and 2 output), `ingestions/`, `extractions/<id>/` (job, case and spreadsheet).
+
+## Production notes
+
+- Run one server process (`run_api.py` does): jobs and their locks live in that process.
+  Scaling out needs a shared job queue and storage (e.g. Redis or a database plus object storage).
+- Put it behind a TLS-terminating reverse proxy; the API itself serves plain HTTP.
+- Not included yet: rate limiting, per-client keys with scopes, retention and deletion schedules
+  for stored documents, and uploading a different template per request.
