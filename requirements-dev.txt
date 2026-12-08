@@ -1,0 +1,5 @@
+-r requirements.txt
+# Test-only: build synthetic PDFs and cross-check results with an independent reader
+pytest>=8
+reportlab>=4.0
+pypdf>=5.0

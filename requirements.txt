@@ -1,0 +1,4 @@
+# Runtime dependencies (all permissively licensed; see README > Licences)
+pypdfium2>=5.0,<6
+Pillow>=10.0
+numpy>=1.24

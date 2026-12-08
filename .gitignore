@@ -1,0 +1,12 @@
+# Secrets
+.env
+
+# Customer documents and everything derived from them
+output/
+samples/
+
+# Python / tooling
+.venv/
+__pycache__/
+*.pyc
+.pytest_cache/
