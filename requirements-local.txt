@@ -1,9 +1,0 @@
-# Local / hybrid extraction (EXTRACTION_MODE=local or hybrid). Optional: gemini mode does not need it.
-# Apache-2.0. CPU build; ~1.5 GB with dependencies. Models (~0.6 GB) download once with:
-#   python -m extraction.local_ocr --download
-# after which local mode runs fully offline.
--r requirements.txt
-paddleocr[doc-parser]==3.8.0
-# 3.2.2, not 3.3.x: paddlepaddle 3.3 fails on CPU in PP-StructureV3's layout model
-# ("ConvertPirAttribute2RuntimeAttribute not support"), and without oneDNN it is ~10x slower.
-paddlepaddle==3.2.2

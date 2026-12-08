@@ -12,21 +12,6 @@ from dotenv import load_dotenv
 PROJECT_ROOT = Path(__file__).resolve().parents[1]
 DEFAULT_MODEL = "gemini-3.5-flash-lite"
 
-# Extraction modes (EXTRACTION_MODE in .env, or --mode on the command line):
-#   gemini - every non-blank page goes to Gemini (the original Phase 2 pipeline)
-#   local  - PaddleOCR PP-StructureV3 only; nothing leaves the machine, no API key needed
-#   hybrid - native text or PaddleOCR first; Gemini only where deterministic checks require it
-MODES = ("gemini", "local", "hybrid")
-DEFAULT_MODE = "gemini"
-
-
-def mode_from_env(env_file: Path | None = None) -> str:
-    load_dotenv(env_file or PROJECT_ROOT / ".env", override=False)
-    mode = os.getenv("EXTRACTION_MODE", "").strip().lower() or DEFAULT_MODE
-    if mode not in MODES:
-        raise ValueError(f"EXTRACTION_MODE must be one of {', '.join(MODES)} (got '{mode}')")
-    return mode
-
 
 def _float_env(name: str, default: float | None) -> float | None:
     raw = os.getenv(name, "").strip()
@@ -90,17 +75,3 @@ class ExtractionConfig:
     min_amount_coverage: float = 0.80        # extracted amounts / amounts in the text
     max_unmatched_amount_ratio: float = 0.10 # extracted amounts not found in the text
 
-    # --- Local OCR (PaddleOCR PP-StructureV3) ----------------------------------
-    # Cells whose OCR recognition score is below this are flagged needs_review.
-    # A high score is NOT treated as proof that a figure is right.
-    ocr_review_confidence: float = 0.95
-
-    # --- Hybrid quality gate (deterministic; see hybrid.py) ---------------------
-    # Structured OCR text is sent to Gemini instead of the image only when all hold:
-    hybrid_min_numeric_confidence: float = 0.97   # lowest OCR score of any figure on the page
-    hybrid_max_review_cells: int = 0              # cells flagged needs_review by ocr_convert
-    hybrid_min_consistent_rows: float = 0.90      # table rows with the full column count
-    # A page with no table, at most this many figures and this mean OCR confidence is
-    # accepted from local OCR alone (narrative text: auditor's report, policies, ...).
-    hybrid_narrative_max_amounts: int = 6
-    hybrid_narrative_min_confidence: float = 0.90

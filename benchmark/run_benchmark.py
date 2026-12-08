@@ -1,14 +1,12 @@
-"""Benchmark the extraction modes against a hand-verified ground truth.
+"""Score the Gemini extraction against a hand-verified ground truth.
 
-    # score whatever results already exist (nothing is run, nothing is sent anywhere)
+    # score the existing results in output/<document_id>/extraction (nothing is sent anywhere)
     python benchmark/run_benchmark.py --document-dir output/sample1
 
-    # run the modes first (each in its own process, measuring time, CPU and peak memory), then score
-    python benchmark/run_benchmark.py --document-dir output/sample1 --run --modes local
-    python benchmark/run_benchmark.py --document-dir output/sample1 --run --modes local,gemini,hybrid
+    # extract the ground-truth pages first (calls the Gemini API: about $0.01 per page), then score
+    python benchmark/run_benchmark.py --document-dir output/sample1 --run
 
-gemini and hybrid call the Gemini API (paid tier key in .env); local mode never does.
-Only the ground-truth pages are run. Results: benchmark/results/<document_id>.json and .md.
+Only the ground-truth pages are scored. Results: benchmark/results/<document_id>.json and .md.
 
 Scoring (per ground-truth page):
   rows      GT rows are aligned to extracted rows in order, by label similarity, across all
@@ -18,20 +16,16 @@ Scoring (per ground-truth page):
   figures   exact: the printed figure, parsed with the pipeline's own parser, is identical
             (every digit, decimals and sign) at the aligned row and mapped column.
   statuses  dash / zero / blank cells must carry the same status.
-  safety    wrong or missing figures that the output flagged (needs_review, ambiguous,
-            unreadable) versus those it presented as fact.
+  safety    wrong or missing figures that the output marked ambiguous / unreadable / missing,
+            versus those it presented as fact.
 """
 
 from __future__ import annotations
 
 import argparse
 import json
-import os
-import platform
 import re
-import subprocess
 import sys
-import time
 from dataclasses import dataclass, field
 from datetime import datetime, timezone
 from decimal import Decimal
@@ -41,10 +35,9 @@ from pathlib import Path
 ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT))
 
-from extraction.pipeline import output_dir_name  # noqa: E402
+from extraction.pipeline import OUTPUT_DIR, REVIEW_STATUSES  # noqa: E402
 from extraction.validation import parse_amount  # noqa: E402
 
-MODES = ("local", "gemini", "hybrid")
 DEFAULT_GT = ROOT / "benchmark" / "ground_truth" / "audited_financials_2081_82.json"
 _YEAR = re.compile(r"(?<!\d)(?:19|20)\d{2}(?!\d)")
 
@@ -124,7 +117,7 @@ class Score:
     years_preserved: int = 0
     spurious_figures: int = 0           # extracted figures that match no GT figure on the page
     extracted_figures: int = 0
-    review_flags: int = 0               # extracted cells flagged needs_review on GT pages
+    review_flags: int = 0               # extracted cells marked ambiguous / unreadable / missing
     errors: list = field(default_factory=list)
 
     def add(self, other: "Score") -> None:
@@ -189,7 +182,7 @@ def score_page(gt_page: dict, data: dict | None) -> Score:
     s.tables_extracted = len(ex_tables)
     ex_rows = [(ti, r) for ti, t in enumerate(ex_tables) for r in t["rows"]]
     ex_cells = [c for _, r in ex_rows for c in r["cells"]]
-    s.review_flags = sum(1 for c in ex_cells if c.get("needs_review"))
+    s.review_flags = sum(1 for c in ex_cells if c["status"] in REVIEW_STATUSES)
     ex_figures = [_amount(c["raw_text"]) for c in ex_cells if c["status"] in ("number", "zero")]
     ex_figures = [v for v in ex_figures if v is not None]
     s.extracted_figures = len(ex_figures)
@@ -250,7 +243,7 @@ def score_page(gt_page: dict, data: dict | None) -> Score:
                 j = column_for(gti, eti, k)
                 cell = next((c for c in erow["cells"] if c["column_index"] == j), None)
             ex_val = _amount(cell["raw_text"]) if cell and cell["status"] in ("number", "zero") else None
-            flagged = bool(cell and (cell.get("needs_review") or cell["status"] in ("ambiguous", "unreadable")))
+            flagged = bool(cell and cell["status"] in REVIEW_STATUSES)
             where = f"p{gt_page['page_number']} '{grow['label']}' col {k}"
             if st == "number":
                 v = _amount(raw)
@@ -280,13 +273,12 @@ def score_page(gt_page: dict, data: dict | None) -> Score:
     return s
 
 
-# --------------------------------------------------------------------------- page records
+# --------------------------------------------------------------------------- report
 
-def load_mode(doc_dir: Path, mode: str, pages: list[int]) -> dict[int, dict]:
-    out_dir = doc_dir / output_dir_name(mode)
+def load_records(doc_dir: Path, pages: list[int]) -> dict[int, dict]:
     records = {}
     for n in pages:
-        f = out_dir / f"page_{n:02d}.json"
+        f = doc_dir / OUTPUT_DIR / f"page_{n:02d}.json"
         if f.is_file():
             records[n] = json.loads(f.read_text(encoding="utf-8"))
     return records
@@ -294,132 +286,52 @@ def load_mode(doc_dir: Path, mode: str, pages: list[int]) -> dict[int, dict]:
 
 def cost_and_time(records: dict[int, dict]) -> dict:
     total = {"pages": len(records), "api_calls": 0, "input_tokens": 0, "output_tokens": 0, "thinking_tokens": 0,
-             "estimated_cost_usd": 0.0, "local_ocr_seconds": 0.0, "gemini_seconds": 0.0, "routes": {}}
+             "estimated_cost_usd": 0.0, "gemini_seconds": 0.0, "routes": {}}
     for r in records.values():
         u = r.get("usage") or {}
         for k in ("api_calls", "input_tokens", "output_tokens", "thinking_tokens"):
             total[k] += u.get(k) or 0
         total["estimated_cost_usd"] += u.get("estimated_cost_usd") or 0.0
-        local = r.get("local_ocr") or {}
-        total["local_ocr_seconds"] += local.get("ocr_seconds") or 0.0
         total["gemini_seconds"] += (r.get("timing_seconds") or {}).get("gemini") or 0.0
-        route = r.get("extraction_method") or r.get("route") or r.get("status")
-        total["routes"][route] = total["routes"].get(route, 0) + 1
+        total["routes"][r.get("route") or r.get("status")] = total["routes"].get(r.get("route") or r.get("status"), 0) + 1
     n = max(1, len(records))
-    total["seconds_per_page"] = round((total["local_ocr_seconds"] + total["gemini_seconds"]) / n, 1)
-    total["cost_per_page_usd"] = round(total["estimated_cost_usd"] / n, 5)
-    total["estimated_cost_usd"] = round(total["estimated_cost_usd"], 5)
-    total["local_ocr_seconds"] = round(total["local_ocr_seconds"], 1)
-    total["gemini_seconds"] = round(total["gemini_seconds"], 1)
+    total.update(seconds_per_page=round(total["gemini_seconds"] / n, 1),
+                 cost_per_page_usd=round(total["estimated_cost_usd"] / n, 5),
+                 estimated_cost_usd=round(total["estimated_cost_usd"], 5),
+                 gemini_seconds=round(total["gemini_seconds"], 1))
     return total
 
 
-# --------------------------------------------------------------------------- running modes
-
-def machine_info() -> dict:
-    import psutil
-    return {"cpu": platform.processor(), "logical_cores": os.cpu_count(),
-            "ram_gb": round(psutil.virtual_memory().total / 2**30, 1), "os": platform.platform(),
-            "python": platform.python_version(), "gpu": "none used (CPU inference)"}
-
-
-def run_mode(doc_dir: Path, mode: str, pages: list[int], force: bool) -> dict:
-    """Run one mode in a child process; sample its memory and CPU while it runs."""
-    import psutil
-    cmd = [sys.executable, str(ROOT / "run_pipeline.py"), "-d", str(doc_dir), "--mode", mode,
-           "--pages", ",".join(map(str, pages))] + (["--force"] if force else [])
-    start = time.perf_counter()
-    log_path = ROOT / "benchmark" / "results" / f"run_{mode}.log"   # a file, not a pipe: Paddle logs a lot
-    log_path.parent.mkdir(parents=True, exist_ok=True)
-    log = open(log_path, "w", encoding="utf-8")
-    proc = subprocess.Popen(cmd, cwd=ROOT, stdout=log, stderr=subprocess.STDOUT,
-                            env={**os.environ, "PYTHONIOENCODING": "utf-8"})
-    ps = psutil.Process(proc.pid)
-    peak, cpu_by_pid = 0, {}
-    while proc.poll() is None:
-        # Include children: on Windows a venv's python.exe is a launcher that runs the real
-        # interpreter as a child process.
-        try:
-            tree = [ps] + ps.children(recursive=True)
-        except psutil.Error:
-            tree = []
-        rss = 0
-        for q in tree:
-            try:
-                rss += q.memory_info().rss
-                t = q.cpu_times()
-                cpu_by_pid[q.pid] = t.user + t.system
-            except psutil.Error:
-                pass
-        peak = max(peak, rss)
-        time.sleep(0.25)
-    cpu = sum(cpu_by_pid.values())
-    log.close()
-    output = log_path.read_text(encoding="utf-8", errors="replace")
-    result = {"exit_code": proc.returncode, "wall_seconds": round(time.perf_counter() - start, 1),
-              "cpu_seconds": round(cpu, 1), "peak_memory_mb": round(peak / 2**20), "forced": force,
-              "log": str(log_path.relative_to(ROOT)),
-              "ran_at": datetime.now(timezone.utc).isoformat(timespec="seconds")}
-    if proc.returncode != 0:
-        errors = [ln for ln in output.splitlines() if ln.startswith("ERROR")]
-        result["error"] = errors[-1] if errors else f"exit code {proc.returncode}"
-    return result
-
-
-# --------------------------------------------------------------------------- report
-
-def build_report(doc_dir: Path, gt: dict, modes: list[str], runs: dict) -> dict:
+def build_report(doc_dir: Path, gt: dict) -> dict:
     pages = [p["page_number"] for p in gt["pages"]]
+    records = load_records(doc_dir, pages)
     report = {"document_dir": str(doc_dir), "ground_truth": gt["document"], "ground_truth_status": gt["status"],
               "pages": pages, "generated_at": datetime.now(timezone.utc).isoformat(timespec="seconds"),
-              "machine": machine_info(), "modes": {}}
-    for mode in modes:
-        records = load_mode(doc_dir, mode, pages)
-        entry = {"run": runs.get(mode), "available_pages": sorted(records)}
-        if not records:
-            entry["status"] = "no results"
-            report["modes"][mode] = entry
-            continue
-        total, per_page = Score(), {}
-        for gt_page in gt["pages"]:
-            rec = records.get(gt_page["page_number"])
-            sc = score_page(gt_page, rec.get("data") if rec and rec.get("status") == "completed" else None)
-            per_page[gt_page["page_number"]] = sc.summary()
-            total.add(sc)
-        entry.update(status="scored" if len(records) == len(pages) else "partial", summary=total.summary(),
-                     per_page=per_page, errors=total.errors, cost_and_time=cost_and_time(records))
-        report["modes"][mode] = entry
+              "model": next((r.get("model") for r in records.values()), None), "available_pages": sorted(records)}
+    if not records:
+        report["status"] = "no results"
+        return report
+    total, per_page = Score(), {}
+    for gt_page in gt["pages"]:
+        rec = records.get(gt_page["page_number"])
+        sc = score_page(gt_page, rec.get("data") if rec and rec.get("status") == "completed" else None)
+        per_page[gt_page["page_number"]] = sc.summary()
+        total.add(sc)
+    report.update(status="scored" if len(records) == len(pages) else "partial", summary=total.summary(),
+                  per_page=per_page, errors=total.errors, cost_and_time=cost_and_time(records))
     return report
 
 
 def to_markdown(report: dict) -> str:
-    modes = [m for m, e in report["modes"].items() if e.get("summary")]
     lines = [f"# Extraction benchmark: {report['ground_truth']}", "",
-             f"Pages {', '.join(map(str, report['pages']))}. Ground truth: **{report['ground_truth_status']}**. "
-             f"Generated {report['generated_at']}.", "",
-             f"Machine: {report['machine']['cpu']}, {report['machine']['logical_cores']} logical cores, "
-             f"{report['machine']['ram_gb']} GB RAM, {report['machine']['gpu']}.", ""]
-    missing = [m for m, e in report["modes"].items() if not e.get("summary")]
-    if missing:
-        lines += [f"Not scored (no results yet): {', '.join(missing)}.", ""]
-    if modes:
-        keys = list(report["modes"][modes[0]]["summary"].keys())
-        lines += ["| metric | " + " | ".join(modes) + " |", "|---|" + "---|" * len(modes)]
-        for k in keys:
-            lines.append(f"| {k} | " + " | ".join(str(report["modes"][m]["summary"][k]) for m in modes) + " |")
-        ct_keys = ["seconds_per_page", "local_ocr_seconds", "gemini_seconds", "api_calls", "input_tokens",
-                   "output_tokens", "thinking_tokens", "estimated_cost_usd", "cost_per_page_usd"]
-        for k in ct_keys:
-            lines.append(f"| {k} | " + " | ".join(str(report["modes"][m]["cost_and_time"][k]) for m in modes) + " |")
-        for k in ("wall_seconds", "cpu_seconds", "peak_memory_mb"):
-            lines.append(f"| run {k} | " + " | ".join(str((report["modes"][m].get("run") or {}).get(k, "-"))
-                                                       for m in modes) + " |")
-        lines += ["", "## Errors (figures)", ""]
-        for m in modes:
-            errs = report["modes"][m]["errors"]
-            lines.append(f"**{m}** ({len(errs)}):")
-            lines += [f"- {e}" for e in errs[:40]] or ["- none"]
-            lines.append("")
+             f"Model `{report['model']}`, pages {', '.join(map(str, report['pages']))}. Ground truth: "
+             f"**{report['ground_truth_status']}**. Generated {report['generated_at']}.", ""]
+    if not report.get("summary"):
+        return "\n".join(lines + ["No extraction results yet: run with --run, or run_pipeline.py first."])
+    lines += ["| metric | value |", "|---|---|"]
+    lines += [f"| {k} | {v} |" for k, v in report["summary"].items()]
+    lines += [f"| {k} | {v} |" for k, v in report["cost_and_time"].items() if k != "routes"]
+    lines += ["", "## Figure errors", ""] + ([f"- {e}" for e in report["errors"]] or ["- none"])
     return "\n".join(lines)
 
 
@@ -427,27 +339,19 @@ def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(description=__doc__.split("\n")[0])
     parser.add_argument("--document-dir", "-d", type=Path, required=True)
     parser.add_argument("--ground-truth", "-g", type=Path, default=DEFAULT_GT)
-    parser.add_argument("--modes", default=",".join(MODES), help="Comma-separated: local,gemini,hybrid")
-    parser.add_argument("--run", action="store_true", help="Run the modes before scoring (gemini/hybrid use the API).")
-    parser.add_argument("--force", action="store_true", help="With --run: ignore caches so timings are real.")
+    parser.add_argument("--run", action="store_true", help="Extract the ground-truth pages first (uses the Gemini API).")
+    parser.add_argument("--force", action="store_true", help="With --run: ignore cached results (re-bills every page).")
     parser.add_argument("--out", type=Path, default=ROOT / "benchmark" / "results")
     args = parser.parse_args(argv)
 
     gt = json.loads(args.ground_truth.read_text(encoding="utf-8"))
-    modes = [m.strip() for m in args.modes.split(",") if m.strip()]
-    pages = [p["page_number"] for p in gt["pages"]]
+    if args.run:
+        from extraction import run_extraction
+        run_extraction(args.document_dir, pages={p["page_number"] for p in gt["pages"]}, force=args.force)
+
+    report = build_report(args.document_dir, gt)
     args.out.mkdir(parents=True, exist_ok=True)
     doc_id = args.document_dir.resolve().name
-    runs_file = args.out / f"{doc_id}_runs.json"
-    runs = json.loads(runs_file.read_text(encoding="utf-8")) if runs_file.is_file() else {}
-    if args.run:
-        for mode in modes:
-            print(f"Running {mode} on pages {pages} ...", flush=True)
-            runs[mode] = run_mode(args.document_dir, mode, pages, args.force)
-            print(f"  {runs[mode]}", flush=True)
-        runs_file.write_text(json.dumps(runs, indent=2), encoding="utf-8")
-
-    report = build_report(args.document_dir, gt, modes, runs)
     (args.out / f"{doc_id}.json").write_text(json.dumps(report, indent=2, ensure_ascii=False), encoding="utf-8")
     md = to_markdown(report)
     (args.out / f"{doc_id}.md").write_text(md, encoding="utf-8")
