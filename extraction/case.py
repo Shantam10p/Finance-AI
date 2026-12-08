@@ -128,7 +128,7 @@ def build_case(documents: list[tuple[Path, dict]], case_id: str | None, output_r
         "case_id": case_id,
         "generated_at": datetime.now(timezone.utc).isoformat(timespec="seconds"),
         "status": "needs_review" if warnings else "completed",
-        "company_name": sorted(companies)[0] if len(companies) == 1 else None,
+        "company_name": _company_name(entries, periods, keys),
         "documents": entries,
         # One entry per fiscal year: which document supplies it, and the alternatives.
         "periods": periods,
@@ -164,6 +164,16 @@ def _assign_periods(entries: list[dict]) -> list[dict]:
                         "statement_basis": best["statement_basis"], "role": best["role"],
                         "alternatives": candidates[1:]})
     return periods
+
+
+def _company_name(entries: list[dict], periods: list[dict], keys: set) -> str | None:
+    """One name when every document names the same company (spelling aside): as printed in the
+    document supplying the latest year. None when the documents name different companies."""
+    names = [e["company_name"] for e in entries if e["company_name"]]
+    if len(keys) > 1 or not names:
+        return None
+    latest = periods[-1]["source_document"] if periods else None
+    return next((e["company_name"] for e in entries if e["document_id"] == latest and e["company_name"]), names[0])
 
 
 def _neg_year(fy: str | None) -> int:
