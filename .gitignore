@@ -16,3 +16,7 @@ __pycache__/
 # Benchmark files contain figures transcribed from confidential sample documents
 benchmark/ground_truth/
 benchmark/results/
+
+# Local test runs (customer documents and spreadsheets)
+run*/
+result*/
