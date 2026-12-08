@@ -41,9 +41,11 @@ def extraction_json(amounts=("12,500,000.00", "(8,200,000.00)", "4,300,000.00", 
         rows.append({"label": "Other", "note_ref": None, "row_type": "line_item", "cells": extra_cells})
     return json.dumps({
         "statement_type": "statement_of_profit_or_loss", "statement_title": "Statement of Profit or Loss",
+        "statement_basis": "unknown", "consolidated": None,
         "company_name": "Example Pvt. Ltd.", "company_details": None, "reporting_periods": ["2081/82"],
         "currency": "NPR", "unit": None,
-        "tables": [{"title": "Statement of Profit or Loss", "statement_type": "statement_of_profit_or_loss",
+        "tables": [{"title": "Statement of Profit or Loss", "note_number": None,
+                    "statement_type": "statement_of_profit_or_loss",
                     "currency": "NPR", "unit": None,
                     "columns": [{"column_index": 0, "header": "2081/82", "period": "2081/82"}],
                     "rows": rows, "continued_from_previous_page": False, "continues_on_next_page": False}],
@@ -54,6 +56,7 @@ def extraction_json(amounts=("12,500,000.00", "(8,200,000.00)", "4,300,000.00", 
 def narrative_json() -> str:
     return json.dumps({
         "statement_type": "notes_to_financial_statements", "statement_title": "Notes to the financial statements",
+        "statement_basis": "unknown", "consolidated": None,
         "company_name": None, "company_details": None, "reporting_periods": [], "currency": None, "unit": None,
         "tables": [], "notes": [{"note_ref": None, "title": None, "text": "Notes to the financial statements"}],
         "issues": [], "content_complete": True,

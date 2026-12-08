@@ -4,7 +4,7 @@ from __future__ import annotations
 
 import hashlib
 
-PROMPT_VERSION = "1.0"
+PROMPT_VERSION = "1.1"
 
 BASE_INSTRUCTIONS = """\
 You are transcribing one page of a company's financial statements (often audited statements
@@ -31,6 +31,15 @@ Return JSON that matches the provided schema. Rules:
 7. Put narrative accounting notes in notes (verbatim). Do not repeat table figures there.
 8. List every unreadable, ambiguous, cut-off or inconsistent item in issues.
 9. Set content_complete to false if any financial content could not be captured fully.
+10. statement_basis: "audited" only for an auditor's report or a page stating the figures are
+    audited; "provisional", "unaudited" or "projected" (also forecast, budget, estimated) only
+    when the page says so, e.g. "Provisional Balance Sheet". Otherwise "unknown".
+11. consolidated: true for consolidated/group statements, false when titled standalone or
+    separate, otherwise null.
+12. Copy each column's period (date or fiscal year) exactly as printed in its header, and each
+    table's printed currency and unit (e.g. "Amount in NPR", "Rs. '000"). note_number is the
+    note or schedule number printed with a table's title, e.g. "3.21" for "3.21 Administrative
+    Expenses".
 """
 
 IMAGE_ONLY = "The page image is attached. It is the only source."

@@ -18,7 +18,7 @@ from enum import Enum
 
 from pydantic import BaseModel, Field
 
-SCHEMA_VERSION = "1.0"
+SCHEMA_VERSION = "1.1"
 
 
 class StatementType(str, Enum):
@@ -34,6 +34,14 @@ class StatementType(str, Enum):
     management_or_directors_report = "management_or_directors_report"
     cover_or_contents = "cover_or_contents"
     other = "other"
+
+
+class StatementBasis(str, Enum):
+    audited = "audited"            # audited statements, or the auditor's report itself
+    provisional = "provisional"    # titled provisional
+    unaudited = "unaudited"        # titled unaudited / management accounts
+    projected = "projected"        # projected, forecast, budget, estimated
+    unknown = "unknown"            # the page does not say
 
 
 class CellStatus(str, Enum):
@@ -77,6 +85,8 @@ class Column(BaseModel):
 
 class Table(BaseModel):
     title: str | None = Field(description="Table or schedule title as printed.")
+    note_number: str | None = Field(description="Note or schedule number printed in or before the title, "
+                                                "e.g. '3.21' or '22'; null if none.")
     statement_type: StatementType
     currency: str | None = Field(description="Currency as printed or stated for this table, e.g. 'NPR', 'Rs.'.")
     unit: str | None = Field(description="Scale as printed, e.g. 'in NPR', \"in '000\". Null if not stated.")
@@ -101,6 +111,10 @@ class Issue(BaseModel):
 class PageExtraction(BaseModel):
     statement_type: StatementType = Field(description="Main content type of the page.")
     statement_title: str | None = Field(description="Main title as printed.")
+    statement_basis: StatementBasis = Field(description="Audited, provisional, unaudited or projected, "
+                                                        "only as stated on this page; otherwise unknown.")
+    consolidated: bool | None = Field(description="True if titled consolidated/group, false if titled "
+                                                  "standalone/separate; null if not stated.")
     company_name: str | None = Field(description="As printed on this page; null if absent.")
     company_details: str | None = Field(description="Address, registration or PAN numbers as printed.")
     reporting_periods: list[str] = Field(description="Periods/dates printed on the page, verbatim.")

@@ -10,7 +10,9 @@ import hashlib
 import json
 import logging
 import os
+import re
 import time
+from collections import Counter
 from datetime import datetime, timezone
 from pathlib import Path
 
@@ -19,15 +21,20 @@ from PIL import Image
 from .config import ExtractionConfig, GeminiSettings
 from .gemini import GeminiCallError, GeminiExtractor, Usage
 from .orientation import OrientationClassifier, correct_orientation
+from .periods import currency_code, fiscal_year, normalise_company, unit_multiplier
 from .prompt import PROMPT_VERSION, build_prompt, prompt_fingerprint
 from .routing import IMAGE_TEXT, SKIP, TEXT, Route, ink_fraction, route_page
 from .schema import SCHEMA_VERSION, schema_fingerprint
 from .validation import validate_response
 
 logger = logging.getLogger(__name__)
-PHASE2_VERSION = "0.2.0"
+PHASE2_VERSION = "0.3.0"
 OUTPUT_DIR = "extraction"
 REVIEW_STATUSES = ("ambiguous", "unreadable", "missing")
+# Statements whose value columns are reporting periods (used for the document's fiscal years).
+PRIMARY_STATEMENTS = ("statement_of_financial_position", "statement_of_profit_or_loss",
+                      "statement_of_comprehensive_income", "statement_of_cash_flows")
+_NOTE_IN_TITLE = re.compile(r"(?i)^\s*(?:note|schedule)?\s*[.:]?\s*(\d+(?:\.\d+)*)\b")
 
 
 class Phase1OutputError(RuntimeError):
@@ -249,24 +256,35 @@ def _document_summary(manifest: dict, records: list[dict], processed: set[int], 
             totals.input_tokens += u["input_tokens"]
             totals.output_tokens += u["output_tokens"]
             totals.thinking_tokens += u["thinking_tokens"]
-        data = r.get("data")
-        if not data:
-            continue
+    completed = [r for r in records if r.get("data")]
+    profile = document_profile(completed)
+
+    for r in completed:
+        data = r["data"]
         n, image = r["page_number"], r["inputs"].get("image") or r["orientation"]["prepared_image"]
         for i, table in enumerate(data["tables"]):
+            table = _normalise_table(table, data, profile)
             tables.append({"page_number": n, "table_index": i, "source_image": image, **table})
             headers = {c["column_index"]: c for c in table["columns"]}
+            mult = table["unit_multiplier"]
             for ri, row in enumerate(table["rows"]):
+                row_year = fiscal_year(row["label"])     # e.g. "32 Ashad 2083" rows in a PPE note
                 for c in row["cells"]:
                     col = headers.get(c["column_index"], {})
+                    value = c.get("value")
+                    year, year_from = (col["fiscal_year"], "column") if col.get("fiscal_year") else                         ((row_year, "row_label") if row_year else (None, None))
                     cells.append({
                         "page_number": n, "table_index": i, "table_title": table.get("title"),
-                        "statement_type": table.get("statement_type"), "row_index": ri,
-                        "row_label": row["label"], "note_ref": row.get("note_ref"), "row_type": row.get("row_type"),
-                        "column_index": c["column_index"], "column_header": col.get("header"),
-                        "period": col.get("period"), "raw_text": c["raw_text"], "status": c["status"],
-                        "value": c.get("value"), "needs_review": c["status"] in REVIEW_STATUSES,
-                        "source_image": image,
+                        "note_number": table["note_number"], "statement_type": table.get("statement_type"),
+                        "row_index": ri, "row_label": row["label"], "note_ref": row.get("note_ref"),
+                        "row_type": row.get("row_type"), "column_index": c["column_index"],
+                        "column_header": col.get("header"), "period": col.get("period"),
+                        "fiscal_year": year, "fiscal_year_from": year_from,
+                        "raw_text": c["raw_text"], "status": c["status"],
+                        "value": value, "unit_multiplier": mult,
+                        # Amount in currency units (e.g. rupees): printed value x stated unit.
+                        "amount": round(value * mult, 2) if value is not None and mult else None,
+                        "needs_review": c["status"] in REVIEW_STATUSES, "source_image": image,
                     })
         notes += [{"page_number": n, **note} for note in data["notes"]]
         issues += [{"page_number": n, **issue} for issue in data["issues"]]
@@ -316,17 +334,109 @@ def _document_summary(manifest: dict, records: list[dict], processed: set[int], 
             "orientation_correction": (r.get("orientation") or {}).get("correction_applied"),
             "prepared_image": (r.get("orientation") or {}).get("prepared_image"),
             "statement_type": (r.get("data") or {}).get("statement_type"),
+            "statement_basis": (r.get("data") or {}).get("statement_basis"),
             "estimated_cost_usd": (r.get("usage") or {}).get("estimated_cost_usd"),
             "timing_seconds": r.get("timing_seconds"),
             "warnings": r["warnings"],
             "error": r["error"],
             "extraction_file": f"{OUTPUT_DIR}/page_{r['page_number']:02d}.json",
         } for r in records],
+        "document_profile": profile,
         "companies": [{"name": k, "pages": v} for k, v in companies.items()],
-        "reporting_periods": [{"period": k, "pages": v} for k, v in periods.items()],
+        "reporting_periods": [{"period": k, "fiscal_year": fiscal_year(k), "pages": v} for k, v in periods.items()],
         "tables": tables,
         "notes": notes,
         "issues": issues,
         # One row per table cell, flat and ready to load into a spreadsheet.
         "cells": cells,
     }
+
+
+# --------------------------------------------------------------------------- normalisation (no model)
+
+def _table_unit(table: dict, page: dict) -> tuple[int | None, str | None]:
+    """Multiplier and currency stated for a table, falling back to the page."""
+    mult = next((m for m in (unit_multiplier(table.get("unit")), unit_multiplier(page.get("unit")),
+                             unit_multiplier(table.get("currency")), unit_multiplier(page.get("currency")))
+                 if m), None)
+    currency = next((c for c in (currency_code(table.get("currency")), currency_code(table.get("unit")),
+                                 currency_code(page.get("currency")), currency_code(page.get("unit"))) if c), None)
+    return mult, currency
+
+
+def document_profile(records: list[dict]) -> dict:
+    """Document-level facts derived deterministically from the page extractions."""
+    warnings: list[str] = []
+    names: Counter = Counter()
+    bases: dict[str, list[int]] = {}
+    consolidated: set = set()
+    currencies: Counter = Counter()
+    multipliers: Counter = Counter()
+    years: list[str] = []
+    for r in records:
+        data, n = r["data"], r["page_number"]
+        if data.get("company_name"):
+            names[data["company_name"]] += 1
+        basis = data.get("statement_basis") or "unknown"
+        if data.get("statement_type") == "auditor_report":
+            basis = "audited"
+        if basis != "unknown":
+            bases.setdefault(basis, []).append(n)
+        if data.get("consolidated") is not None:
+            consolidated.add(data["consolidated"])
+        for table in data["tables"]:
+            mult, currency = _table_unit(table, data)
+            if currency:
+                currencies[currency] += 1
+            if mult:
+                multipliers[mult] += 1
+            if table.get("statement_type") in PRIMARY_STATEMENTS:
+                for col in table["columns"]:
+                    fy = fiscal_year(col.get("period")) or fiscal_year(col.get("header"))
+                    if fy:
+                        years.append(fy)
+
+    if not bases:
+        basis = "unknown"
+    else:
+        basis = max(bases, key=lambda b: len(bases[b]))
+        if len(bases) > 1:
+            warnings.append(f"mixed statement basis on pages: {bases}")
+    if len(currencies) > 1:
+        warnings.append(f"several currencies stated: {dict(currencies)}")
+    if len(multipliers) > 1:
+        warnings.append(f"several units stated: {dict(multipliers)}")
+    unit_assumed = not multipliers
+    if unit_assumed:
+        warnings.append("no unit stated anywhere; amounts assumed to be in currency units (x1)")
+    fiscal_years = sorted(set(years))
+    company = names.most_common(1)[0][0] if names else None
+    if len({normalise_company(n) for n in names}) > 1:
+        warnings.append(f"different company names printed: {sorted(names)}")
+    return {
+        "company_name": company,
+        "company_key": normalise_company(company) if company else None,
+        "statement_basis": basis,
+        "basis_pages": bases,
+        "consolidated": consolidated.pop() if len(consolidated) == 1 else None,
+        "currency": currencies.most_common(1)[0][0] if currencies else None,
+        "unit_multiplier": multipliers.most_common(1)[0][0] if multipliers else 1,
+        "unit_assumed": unit_assumed,
+        "fiscal_years": fiscal_years,
+        "current_fiscal_year": fiscal_years[-1] if fiscal_years else None,
+        "warnings": warnings,
+    }
+
+
+def _normalise_table(table: dict, page: dict, profile: dict) -> dict:
+    mult, currency = _table_unit(table, page)
+    note = table.get("note_number")
+    if not note and table.get("title") and table.get("statement_type") in ("notes_to_financial_statements",
+                                                                          "supporting_schedule"):
+        m = _NOTE_IN_TITLE.match(table["title"])
+        note = m.group(1) if m else None
+    columns = [{**c, "fiscal_year": fiscal_year(c.get("period")) or fiscal_year(c.get("header"))}
+               for c in table["columns"]]
+    return {**table, "note_number": note, "columns": columns,
+            "currency_code": currency or profile["currency"],
+            "unit_multiplier": mult or profile["unit_multiplier"]}

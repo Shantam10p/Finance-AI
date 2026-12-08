@@ -23,6 +23,15 @@
 This runs Phase 1, then Phase 2, and writes `output/<document_id>/extraction/extracted_document.json`.
 A repeat run reuses both the Phase 1 output and every unchanged page extraction.
 
+Several documents for one customer (e.g. last year's audited statements and this year's
+provisional ones) are processed together and merged into one case:
+
+```bash
+.venv\Scripts\python run_pipeline.py --input samples/audited_2081_82.pdf samples/provisional_2082_83.pdf --case rajshree
+```
+
+See [Several documents: cases](#several-documents-cases).
+
 ## Install
 
 Requires Python 3.10+ (developed and tested on 3.13, Windows 11).
@@ -199,8 +208,9 @@ All are commercially compatible. Have legal review the bundled notices before di
 python -m pytest -q
 ```
 
-There are 86 tests: 37 for Phase 1, 46 for the Gemini pipeline (`test_extraction.py`) and
-3 for the benchmark scorer (`test_benchmark.py`). Synthetic fixtures are generated on the
+There are 121 tests: 37 for Phase 1, 46 for the Gemini pipeline (`test_extraction.py`), 35
+for fiscal years, units and multi-document cases (`test_case.py`) and 3 for the benchmark
+scorer (`test_benchmark.py`). Synthetic fixtures are generated on the
 fly, and the benchmark samples in `samples/` are processed by the full pipeline and
 cross-checked with pypdf. Phase 2 tests use a fake Gemini client, so nothing is sent to an
 external API.
@@ -278,6 +288,10 @@ python run_pipeline.py --document-dir output/<document_id> --dry-run
 
 # Selected pages / ignore the cache
 python run_pipeline.py --document-dir output/<document_id> --pages 7,12 --force
+
+# Several documents of one customer, merged into output/cases/<case>/case.json
+python run_pipeline.py --input audited.pdf provisional.pdf --case <case>
+python run_pipeline.py --document-dir output/<doc_a> output/<doc_b> --case <case>
 ```
 
 Before extracting anything, the pipeline checks that the configured model is available to
@@ -338,10 +352,12 @@ these is true:
 `schema.py` defines a single Pydantic model. It is sent to Gemini as the response JSON
 Schema and is also used to validate each answer.
 
-- **Per page:** statement type, title, company name and details, reporting periods,
-  currency, unit, tables, notes, issues, and `content_complete`.
-- **Tables:** columns (the header as printed, plus its period) and rows (label, note
-  reference, and type: heading, line item, subtotal or total), with one cell per column.
+- **Per page:** statement type, title, statement basis (audited, provisional, unaudited,
+  projected, or unknown when the page does not say), consolidated or not, company name and
+  details, reporting periods, currency, unit, tables, notes, issues, and `content_complete`.
+- **Tables:** note number, columns (the header as printed, plus its period) and rows
+  (label, note reference, and type: heading, line item, subtotal or total), with one cell
+  per column.
 - **Cells:** each holds `raw_text` exactly as printed and a `status`: `number`, `zero`,
   `dash`, `blank`, `text`, `unreadable`, `ambiguous` or `missing`.
 
@@ -385,13 +401,57 @@ and the thinking and media-resolution settings. `--force` overrides this.
 - `.env`, `output/` and `samples/` are in `.gitignore`.
 - `--dry-run` checks everything except the API call.
 
-## Spreadsheet-ready cells
+## Fiscal years, units and the document profile
 
-`extracted_document.json` also has a flat **`cells`** list, one entry per table cell, ready
-for Phase 3: page, table, statement type, row label, note, row type, column header, period,
-`raw_text`, status, parsed `value`, `needs_review` (status `ambiguous`, `unreadable` or
-`missing`) and source image. `totals.cells_needing_review` counts the flagged cells, and each
-page records its orientation, Gemini and total time.
+The model copies periods and units exactly as printed. Our own code (`periods.py`) then
+normalises them; the model never converts anything:
+
+- **Fiscal year.** Every column gets a `fiscal_year` such as `2081/82` (Nepal's year runs
+  from 1 Shrawan to the end of Ashadh). It reads "F.Y. 2082-83", "32 Ashadh 2082",
+  "3/31/2081" (month 3 = Ashadh), "31/03/2081" and "16 July 2025". "1 Shrawan 2082" is an
+  opening balance, so it maps to the closing year 2081/82. A numeric date whose day/month
+  order changes the year, or a header like "Current Year", gets `null`: it is never guessed.
+  Note tables whose columns are asset classes take the year from the row label instead
+  (`fiscal_year_from: "row_label"`).
+- **Units.** "Amount in NPR" → ×1, "Rs. '000" → ×1,000, lakh, crore and million are
+  recognised. A table without its own unit uses the page's, then the document's. If no
+  unit is printed anywhere, ×1 is assumed and the profile says so (`unit_assumed`).
+- **Note numbers.** Taken from the model, or parsed from a note's title ("22. Trade
+  Payables" → `22`), so line items can be joined to their notes by `note_ref`.
+
+`extracted_document.json` has a **`document_profile`**: company name (and a comparison key
+that ignores spelling and "Pvt. Ltd."), statement basis, consolidated, currency, unit,
+fiscal years and the current year, plus warnings (mixed basis, several units or company
+names).
+
+It also has a flat **`cells`** list, one entry per table cell, ready for the spreadsheet
+phase: page, table, note number, statement type, row label, note reference, row type,
+column header, period, `fiscal_year`, `raw_text`, status, parsed `value`, `unit_multiplier`,
+`amount` (value × unit, in currency units), `needs_review` (status `ambiguous`,
+`unreadable` or `missing`) and source image. `totals.cells_needing_review` counts the
+flagged cells.
+
+## Several documents: cases
+
+A customer's figures often come from several documents: last year's audited statements,
+this year's provisional statements, projections. Give them together and they are merged
+into `output/cases/<case_id>/case.json` (`extraction/case.py`, no model involved):
+
+- **Each document** is ingested and extracted on its own, with its own folder and cache, so
+  adding a document never re-bills the others.
+- **Each fiscal year gets one source document**, chosen in this order: audited over
+  provisional or unaudited over projected; a document's own current year over another
+  document's comparative column; the newer document; the order given. The other documents
+  covering that year are listed as alternatives.
+- **Conflicts.** Where two documents give the same year, the same statement and the same row
+  label, their amounts are compared; differences over 1 rupee are listed with both pages.
+  Example: a provisional report's comparative column often reclassifies last year's audited
+  figures.
+- **Checks.** Different company names (ignoring spelling and legal suffixes), different
+  currencies, an unstated statement basis or no fiscal year all become warnings, and the
+  case status is then `needs_review`.
+- **`cells`** holds every cell of every document, each with its `document_id`, statement
+  basis and `selected` (true when its document is the chosen source for its year).
 
 ## Benchmark
 
