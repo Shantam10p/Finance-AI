@@ -6,8 +6,10 @@
   AI models, OCR or network calls.
 - **Phase 2 (extraction, `extraction/`, `run_pipeline.py`):** corrects sideways and upside-down
   pages with a small local model, decides with fixed rules what each page needs, and extracts
-  the financial data into schema-validated JSON for Phase 3 (Excel) with Gemini
-  (`gemini-3.5-flash-lite`). See [Phase 2](#phase-2--financial-data-extraction).
+  the financial data into schema-validated JSON for Phase 3 (Excel). Three interchangeable
+  modes: `gemini` (Gemini for every page), `local` (PaddleOCR PP-StructureV3 only, offline,
+  no API) and `hybrid` (local first, Gemini where fixed rules say it is needed). See
+  [Phase 2](#phase-2--financial-data-extraction) and [Extraction modes](#extraction-modes-gemini--local--hybrid).
 
 ## Run the complete pipeline
 
@@ -23,6 +25,9 @@
 This runs Phase 1, then Phase 2, and writes `output/<document_id>/extraction/extracted_document.json`.
 A repeat run reuses both the Phase 1 output and every unchanged page extraction.
 
+Add `--mode local` (no API key needed) or `--mode hybrid`, or set `EXTRACTION_MODE` in `.env`.
+Results then go to `extraction_local/` or `extraction_hybrid/`, so the modes can be compared.
+
 ## Install
 
 Requires Python 3.10+ (developed and tested on 3.13, Windows 11).
@@ -32,6 +37,8 @@ python -m venv .venv
 .venv\Scripts\activate            # Windows  (macOS/Linux: source .venv/bin/activate)
 pip install -r requirements.txt   # runtime: pypdfium2, Pillow, numpy (+ Phase 2: google-genai, onnxruntime, python-dotenv)
 pip install -r requirements-dev.txt   # only for running the tests
+pip install -r requirements-local.txt # only for local / hybrid mode (PaddleOCR, ~1.5 GB)
+python -m extraction.local_ocr --download   # one-time model download (~0.6 GB); then offline
 ```
 
 pypdfium2 ships prebuilt PDFium binaries, so nothing else needs installing: no Poppler, QPDF
@@ -199,10 +206,11 @@ All are commercially compatible. Have legal review the bundled notices before di
 python -m pytest -q
 ```
 
-There are 83 tests: 37 for Phase 1 and 46 for the Gemini pipeline (`test_extraction.py`).
-Synthetic fixtures are generated on the fly, and the benchmark samples in `samples/` are processed by the full pipeline and
-cross-checked with pypdf. Phase 2 tests use a fake Gemini client, so nothing is sent to an
-external API.
+There are 117 tests: 37 for Phase 1, 46 for the Gemini pipeline (`test_extraction.py`) and
+34 for local/hybrid modes and the benchmark scorer (`test_local_hybrid.py`). Synthetic fixtures
+are generated on the fly, and the benchmark samples in `samples/` are processed by the full
+pipeline and cross-checked with pypdf. Phase 2 tests use a fake Gemini client and a fake
+PaddleOCR engine, so nothing is sent to an external API and Paddle is not needed to run them.
 
 | acceptance criterion | covered by |
 |---|---|
@@ -287,7 +295,7 @@ model stops with a clear message and exit code 2.
 
 - **Model.** PaddlePaddle's standalone document orientation classifier, from its official ONNX
   export (Apache-2.0, 6.8 MB, in `models/`). It is run with onnxruntime, so orientation does
-  not need PaddlePaddle. If the model file is
+  not need PaddlePaddle (only the optional local/hybrid modes do). If the model file is
   missing it is downloaded from a pinned URL and its SHA-256 is checked.
 - **Robustness.** Each page is classified at all four 90° rotations, and the aligned
   probabilities are averaged.
@@ -384,13 +392,167 @@ and the thinking and media-resolution settings. `--force` overrides this.
 - `.env`, `output/` and `samples/` are in `.gitignore`.
 - `--dry-run` checks everything except the API call.
 
-## Spreadsheet-ready cells
+## Extraction modes (gemini | local | hybrid)
 
-`extracted_document.json` also has a flat **`cells`** list, one entry per table cell, ready
-for Phase 3: page, table, statement type, row label, note, row type, column header, period,
-`raw_text`, status, parsed `value`, `needs_review` (status `ambiguous`, `unreadable` or
-`missing`) and source image. `totals.cells_needing_review` counts the flagged cells, and each
-page records its orientation, Gemini and total time.
+| mode | what reads the page | leaves the machine | output folder |
+|---|---|---|---|
+| `gemini` (default) | Gemini, every non-blank page (the pipeline above) | page image or text | `extraction/` |
+| `local` | PaddleOCR PP-StructureV3 only | nothing | `extraction_local/` |
+| `hybrid` | native text or PaddleOCR first; Gemini only where the rules below require | only those pages | `extraction_hybrid/` |
+
+Choose with `--mode` or `EXTRACTION_MODE` in `.env`. All three write the same page and
+document format, so they can be compared on one document.
+
+```bash
+python run_pipeline.py -d output/<document_id> --mode local            # offline, no key
+python run_pipeline.py -d output/<document_id> --mode hybrid --dry-run # shows which pages would go to Gemini (runs local OCR, no API)
+python run_pipeline.py -d output/<document_id> --mode hybrid
+```
+
+### Local mode (PaddleOCR PP-StructureV3)
+
+- **Input.** The *prepared* page image: the Phase 1 image, or the orientation-corrected PNG.
+  PP-StructureV3's own document-orientation, unwarping, text-line-orientation and
+  table-orientation classifiers are switched off, so orientation is corrected exactly once,
+  by `orientation.py`. (Its table-orientation classifier turned an upright table on page 14
+  of the sample upside down.)
+- **Models.** PP-DocLayout_plus-L (layout), PP-OCRv5_server_det (text detection),
+  en_PP-OCRv5_mobile_rec (text recognition), SLANeXt / SLANet_plus and RT-DETR-L cell
+  detectors (table structure). The default multilingual `PP-OCRv5_server_rec` took about 3 s
+  per text line on this CPU (about 300 s per page). The English mobile recogniser takes
+  0.06 s per line and read these statements as well or better. Override with
+  `LOCAL_OCR_DET_MODEL` / `LOCAL_OCR_REC_MODEL` (for example a Devanagari model for Nepali text).
+- **Cache.** Results are cached in `ocr/page_NN.json`, keyed on the image hash, the model
+  settings and the package versions. Local and hybrid mode share the cache.
+- **Conversion** (`ocr_convert.py`, pure Python) turns tables into rows and cells in the
+  common schema. Each cell keeps:
+  - `raw_text` exactly as read, plus its status and parsed `value`;
+  - its `bbox` (pixels in the prepared image) and the OCR `confidence`.
+
+  The first column becomes the row label. A column headed "Notes" becomes `note_ref`.
+  Printed titles directly above a table become its title. Other text blocks become notes.
+- **Not guessed.** Statement type, row type, column period, currency, unit, company and
+  `content_complete` stay `null`. PaddleOCR cannot identify them, and a heuristic would be
+  a fabrication.
+- **Checks.** A cell is marked `needs_review`, and an issue is added, when any of these holds:
+  - OCR confidence is below 0.95. A high score is *not* treated as proof.
+  - It contains digits that do not form a clean figure, e.g. `259.279,565.62`.
+  - It holds a stray mark ("." or "。") or unexplained ink.
+  - Its figure's format differs from the rest of its column, e.g. `2` among `x,xxx.xx`.
+  - On a digital page, the figure is absent from the PDF's text layer.
+- **Dashes.** PaddleOCR drops most printed "-" signs, so every cell it leaves empty is
+  checked in the image. Ruling lines are removed first, and a single short horizontal
+  stroke on the row's text line becomes `dash`. Other ink is marked `unreadable` and
+  flagged for review.
+- **PaddleX workaround.** With table orientation off, PaddleX 3.8 crashes when one OCR box
+  spans several cells. `local_ocr._share_table_ocr` gives the table step the page's OCR
+  pipeline.
+
+### Hybrid mode (deterministic, no LLM routing)
+
+| page | route |
+|---|---|
+| blank | skip |
+| digital, text layer keeps the table layout | Gemini on the **native text** (existing text route) |
+| otherwise: run local OCR, then (`hybrid.decide`) | |
+| — no table, ≤ 6 figures, mean OCR confidence ≥ 0.90 | **accept local** (narrative page; no API call) |
+| — tables with every figure parseable, no cell flagged, lowest figure confidence ≥ 0.97, ≥ 90 % of rows with the full column count, no text-layer disagreement | Gemini on the **structured OCR text** (tables as reconstructed; no image) |
+| — anything else | Gemini on the **prepared image** (existing image route) |
+
+Further safeguards:
+- **Fallback.** A structured-OCR answer must contain only figures that are in the OCR
+  output and cover at least 80 % of them; otherwise it is retried once with the image.
+- **Cross-check.** Every Gemini figure is matched to the local OCR, which also gives it a
+  `bbox`. A figure that local OCR did not read identically is flagged `needs_review`.
+- **No paying twice.** If gemini mode already made a byte-identical request (same image,
+  prompt, model and schema), hybrid reuses that result. The copied usage keeps the real
+  cost visible.
+
+### Common output (schema 1.1)
+
+`schema.OutputPage` is a superset of Gemini's response schema (which is unchanged):
+- **Provenance:** `value`, `bbox`, `confidence`, `needs_review` and `extraction_method`, per
+  cell, table and page;
+- **Nullable semantic fields**, so local output can leave them unset;
+- **Normalised output:** every mode's page data is validated against it.
+
+`extracted_document.json` also adds:
+- a flat **`cells`** list, one row per table cell, ready for a spreadsheet: page, table,
+  row label, note, column header, period, `raw_text`, status, value, `needs_review`,
+  confidence, bbox, source image and method;
+- `mode`, per-page `extraction_method`, `hybrid_decision` and timings.
+
+## Benchmark: three modes on the audited report
+
+```bash
+python benchmark/run_benchmark.py -d output/sample1                    # score existing results
+python benchmark/run_benchmark.py -d output/sample1 --run --force --modes local   # run (measured) then score
+```
+
+**Ground truth.** `benchmark/ground_truth/audited_financials_2081_82.json` covers pages 4,
+5, 6, 7, 11 and 14 of `audited_financials_2081_82.pdf`:
+- the dense tables: balance sheet, P&L, cash flow, changes in equity, the PPE schedule, and notes 22–25;
+- 9 tables, 402 cells and 97 figures, with every printed dash and blank recorded.
+
+It was transcribed by Claude from the page images, and all 16 printed totals tie
+arithmetically. **Status: pending human verification.** Scores are only as good as this
+file. The ground truth and the results are git-ignored because they contain the document's
+figures.
+
+**Scoring.** Rows are aligned by label in order, and columns are mapped by where the figures
+sit, so a split table or an extra "Notes" column is not penalised. A figure counts only if
+it is identical, digit for digit with sign, at the right row and column.
+
+Results (6 pages, CPU: Intel i7-1355U, 12 logical cores, 15.7 GB RAM, no GPU; Gemini:
+`gemini-3.5-flash-lite`, default thinking and media settings):
+
+| | local | gemini | hybrid |
+|---|---|---|---|
+| figures exact at right row and column | **96/96** | **96/96** | **96/96** |
+| wrong or missing figures | 0 | 0 | 0 |
+| spurious figures | 1/98 (a dash read as "2", **flagged**) | 0/97 | 0/97 |
+| negatives (parentheses) exact | 7/7 | 7/7 | 7/7 |
+| years in headers and labels preserved | 29/29 | 29/29 | 29/29 |
+| dashes correct | 168/238 | **231/238** | 205/238 |
+| dashes reported as blank | 53 | 7 | 32 |
+| blanks correct | **57/67** | 34/67 | 34/67 |
+| all cells correct (status + value) | 80.1 % | **90.0 %** | 83.6 % |
+| rows aligned | 100 % | 99.3 % | 99.3 % |
+| tables with the right column count | 9/9 | 9/9 | 9/9 |
+| cells flagged for review | 27 | 0 | 0 |
+| time per page | tens of seconds to minutes | 11.6 s | 114.9 s (local OCR + Gemini) |
+| API calls / tokens in / out | 0 | 6 / 9,270 / 23,950 | 6 / 9,028 / 23,993 |
+| cost | $0 | $0.063 ($0.0104/page) | $0.063 ($0.0105/page) |
+| local compute | CPU only; ~1.5 GB packages + 0.6 GB models | network only | as local |
+
+What the numbers show:
+- **Figures are not the differentiator here.** All three modes transcribed every figure
+  exactly, including decimals, parentheses, Nepali-calendar years and the 77-DPI pages.
+  PaddleOCR's one wrong value (a "-" read as "2") was flagged, not presented as fact.
+- **Dashes versus blanks is where the modes differ, and each fails differently.**
+  - PaddleOCR drops most dashes. The pixel check recovers about two thirds, and many of
+    the rest are flagged.
+  - Gemini reads dashes best, but on page 11 and page 7 it **invented 26 dashes** (raw text
+    `_`) in cells that are visibly empty, and it missed 7 real ones.
+  - For a credit spread, nil and not-presented mean the same thing, so both errors are
+    low-impact. They still show that neither engine is a reliable source of truth for that
+    distinction.
+- **Hybrid saved nothing on this document.**
+  - The quality gate is strict: one flagged cell sends the page to the image route. So 5 of
+    6 pages went to the image route, the same call gemini mode makes.
+  - On the one page sent as structured OCR text (page 5), input tokens fell only from 1,545
+    to 1,303, while output tokens (about 3,500 of JSON) dominate the cost. The cost per page
+    was the same, $0.0091.
+  - That page also inherited PaddleOCR's missing dashes.
+  - So the structured-OCR route does not cut Gemini cost meaningfully: output size, not
+    input, drives cost.
+- **Local mode is free but slow and heavy.** It takes tens of seconds to minutes per page
+  on this CPU, against about 12 s for a Gemini call. It also needs about 1.5 GB of packages
+  plus 0.6 GB of models. In exchange the document never leaves the machine, and every cell
+  has coordinates and a confidence.
+- **Not measured:** digital PDFs (none in the samples), where hybrid's native-text route
+  should save the image call entirely, and a second document's ground truth. Treat these
+  results as one document's evidence, not a general verdict.
 
 ## Phase 2 dependencies and licences
 
@@ -401,6 +563,8 @@ page records its orientation, Gemini and total time.
 | python-dotenv | BSD-3-Clause |
 | pydantic (installed by google-genai) | MIT |
 | PP-LCNet_x1_0_doc_ori model weights | Apache-2.0 |
+| paddleocr, paddlex, paddlepaddle 3.2.2 (local / hybrid only, `requirements-local.txt`) | Apache-2.0 |
+| PP-StructureV3 model weights (downloaded once to `~/.paddlex/official_models`) | Apache-2.0 |
 
 ## Phase 2 status and limitations
 
@@ -410,7 +574,7 @@ page records its orientation, Gemini and total time.
   and covered by a test. A full-document run has not been done yet.
 - **Optional settings.** `GEMINI_THINKING_LEVEL` and `GEMINI_MEDIA_RESOLUTION` are left at
   the model's defaults. For dense, small-print tables, `MEDIA_RESOLUTION_HIGH` may improve
-  accuracy at a higher cost per image. Compare both on a hand-verified sample.
+  accuracy at a higher cost per image. Compare both on the benchmark once a key is available.
 - **No live check on low-resolution scans.** Many pages are only 77 DPI. Inspect the
   `issues`, `ambiguous` and `unreadable` cells on the first live run.
 - **Routing thresholds are heuristics.** They come from the two scanned benchmarks and

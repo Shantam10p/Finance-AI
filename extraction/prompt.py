@@ -4,7 +4,7 @@ from __future__ import annotations
 
 import hashlib
 
-PROMPT_VERSION = "1.0"
+PROMPT_VERSION = "1.1"  # 1.1: added the structured-OCR route (hybrid mode)
 
 BASE_INSTRUCTIONS = """\
 You are transcribing one page of a company's financial statements (often audited statements
@@ -61,6 +61,19 @@ image where they differ.
 {text}
 --- END OCR TEXT ---"""
 
+OCR_STRUCTURED = """The page is a scan that a local OCR and table-structure engine has already read. Its output
+is below: tables as reconstructed by the engine (cells in their detected rows and columns),
+then the remaining text blocks. No image is attached.
+- Copy every figure exactly as shown; do not change any character of a figure.
+- Keep each figure in the row and column where the engine placed it.
+- "[unreadable: ...]" or "[ambiguous: ...]" cells must keep that status (add an issue).
+- Your task is to supply the structure the engine cannot: statement type, titles, row types,
+  column periods, currency and unit, company name, and notes, using only what is printed.
+
+--- OCR OUTPUT ---
+{text}
+--- END OCR OUTPUT ---"""
+
 
 def build_prompt(route_kind: str, text: str | None) -> str:
     templates = {
@@ -68,10 +81,11 @@ def build_prompt(route_kind: str, text: str | None) -> str:
         "text": TEXT_ONLY,
         "image+text": IMAGE_AND_NATIVE_TEXT,
         "image+ocr_hint": IMAGE_AND_OCR_HINT,
+        "ocr_structured": OCR_STRUCTURED,
     }
     return BASE_INSTRUCTIONS + "\n" + templates[route_kind].format(text=text or "")
 
 
 def prompt_fingerprint() -> str:
-    material = PROMPT_VERSION + BASE_INSTRUCTIONS + IMAGE_ONLY + TEXT_ONLY + IMAGE_AND_NATIVE_TEXT + IMAGE_AND_OCR_HINT
+    material = PROMPT_VERSION + BASE_INSTRUCTIONS + IMAGE_ONLY + TEXT_ONLY + IMAGE_AND_NATIVE_TEXT + IMAGE_AND_OCR_HINT + OCR_STRUCTURED
     return hashlib.sha256(material.encode()).hexdigest()[:16]

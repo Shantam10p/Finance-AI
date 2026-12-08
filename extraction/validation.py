@@ -123,9 +123,9 @@ def validate_response(raw_json: str | None, route_kind: str, source_text: str | 
     if not extraction.content_complete:
         result.warnings.append("model_reported_incomplete")
 
-    # Text-only route: every figure must come from the page text, and the text's figures
-    # must be covered.
-    if route_kind == "text" and source_text:
+    # Text-only routes (native text, or structured OCR in hybrid mode): every figure must come
+    # from the source text, and the source's figures must be covered.
+    if route_kind in ("text", "ocr_structured") and source_text:
         source = {amount_key(a) for a in find_amounts(source_text)}
         got = {amount_key(a) for a in extracted_amounts if amount_key(a)}
         coverage = len(source & got) / len(source) if source else 1.0

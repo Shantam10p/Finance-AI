@@ -3,6 +3,10 @@
     python run_pipeline.py --input samples/statement.pdf --output output/
     python run_pipeline.py --document-dir output/<document_id>
     python run_pipeline.py --document-dir output/<document_id> --dry-run   # nothing sent to Gemini
+    python run_pipeline.py --document-dir output/<document_id> --mode local  # PaddleOCR only, offline
+
+Mode: --mode, else EXTRACTION_MODE in .env, else gemini. Results go to extraction/ (gemini),
+extraction_local/ or extraction_hybrid/.
 """
 
 from __future__ import annotations
@@ -14,8 +18,10 @@ import sys
 from pathlib import Path
 
 from extraction import GeminiSettings, run_extraction
+from extraction.config import MODES, mode_from_env
 from extraction.gemini import GeminiConfigError
-from extraction.pipeline import OUTPUT_DIR, Phase1OutputError
+from extraction.local_ocr import LocalOCRUnavailable
+from extraction.pipeline import Phase1OutputError, output_dir_name
 from ingestion import IngestionError, process_document
 from ingestion.pipeline import default_document_id
 from ingestion.validation import read_input_file, sha256_bytes
@@ -56,6 +62,8 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--pages", help="Only these pages, e.g. '7,12' or '1-5'.")
     parser.add_argument("--dry-run", action="store_true",
                         help="Orientation and routing only; writes plan.json and calls no API.")
+    parser.add_argument("--mode", choices=MODES,
+                        help="gemini | local | hybrid (default: EXTRACTION_MODE in .env, else gemini).")
     parser.add_argument("--force", action="store_true", help="Ignore cached extraction results.")
     parser.add_argument("--verbose", "-v", action="store_true")
     args = parser.parse_args(argv)
@@ -63,28 +71,30 @@ def main(argv: list[str] | None = None) -> int:
     logging.basicConfig(level=logging.DEBUG if args.verbose else logging.INFO,
                         format="%(asctime)s %(levelname)-7s %(name)s: %(message)s")
     # Keep third-party HTTP logging quiet: request details must not end up in logs.
-    for noisy in ("httpx", "httpcore", "httpx2", "httpcore2", "google_genai", "urllib3"):
+    for noisy in ("httpx", "httpcore", "httpx2", "google_genai", "urllib3"):
         logging.getLogger(noisy).setLevel(logging.WARNING)
 
     try:
+        mode = args.mode or mode_from_env()
         doc_dir = ensure_phase1(args.input, args.output, args.document_id) if args.input else args.document_dir
         document = run_extraction(doc_dir, GeminiSettings.from_env(), dry_run=args.dry_run,
-                                  pages=parse_pages(args.pages), force=args.force)
-    except (IngestionError, Phase1OutputError, GeminiConfigError) as exc:
+                                  pages=parse_pages(args.pages), force=args.force, mode=mode)
+    except (IngestionError, Phase1OutputError, GeminiConfigError, LocalOCRUnavailable, ValueError) as exc:
         print(f"ERROR: {exc}", file=sys.stderr)
         return 2
 
     totals = document["totals"]
     run = totals["this_run"]
     print(f"\nDocument : {document['document_id']}  ({document['status']})")
-    print(f"Model    : {document['model']}")
+    print(f"Mode     : {document['mode']}")
+    print(f"Model    : {document['model'] or 'none (local only)'}")
     print(f"Pages    : {totals['pages']} | completed {totals['completed']} | skipped {totals['skipped']} | "
           f"failed {totals['failed']} | planned {totals['planned']} | from cache {totals['reused_from_cache']} | "
           f"orientation corrected {totals['orientation_corrected']}")
     cost = run["estimated_cost_usd"]
     print(f"This run : {run['api_calls']} API calls, {run['retries']} retries, {run['input_tokens']} in / "
           f"{run['output_tokens'] + run['thinking_tokens']} out tokens, est. "
-          f"{'$%.4f' % cost if cost is not None else 'n/a'}; "
+          f"{'$%.4f' % cost if cost is not None else 'n/a'}; local OCR {run['local_ocr_seconds']} s; "
           f"{totals['cells_needing_review']} cells need review\n")
     print(f"{'page':>4}  {'route':<15} {'orient':>6}  {'status':<10} reason / warnings")
     for p in document["pages"]:
@@ -94,7 +104,7 @@ def main(argv: list[str] | None = None) -> int:
             detail += f"  [{', '.join(p['warnings'][:3])}]"
         print(f"{p['page_number']:>4}  {p['route'] or '-':<15} {rot:>6}  {p['status']:<10} {detail}")
     name = "plan.json" if args.dry_run else "extracted_document.json"
-    print(f"\nOutput   : {doc_dir / OUTPUT_DIR / name}")
+    print(f"\nOutput   : {doc_dir / output_dir_name(document['mode']) / name}")
     return 0 if document["status"] in ("completed", "planned") else 1
 
 

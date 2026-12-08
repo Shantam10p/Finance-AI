@@ -10,3 +10,6 @@ samples/
 __pycache__/
 *.pyc
 .pytest_cache/
+# Benchmark files contain figures transcribed from confidential sample documents
+benchmark/ground_truth/
+benchmark/results/

@@ -7,6 +7,15 @@ Design rules:
   deterministic code (see validation.py), so figures cannot be silently "corrected".
 - Zero, dash, blank, missing and unreadable are distinct statuses.
 - Page numbers and source files are added by the pipeline, not by the model.
+
+Two layers:
+- ``PageExtraction`` and friends: what Gemini must return (its response schema). Unchanged
+  since 1.0, so earlier cached results stay valid.
+- ``OutputPage`` and friends: the common per-page output written by every mode (gemini,
+  local, hybrid). It is a superset: parsed ``value``, source coordinates (``bbox``, pixels in
+  the prepared image), OCR ``confidence``, ``needs_review`` and ``extraction_method``.
+  Semantic fields (statement_type, row_type, period, ...) are nullable here because local
+  OCR cannot identify them reliably and must leave them unset rather than guess.
 """
 
 from __future__ import annotations
@@ -16,9 +25,9 @@ import hashlib
 import json
 from enum import Enum
 
-from pydantic import BaseModel, Field
+from pydantic import BaseModel, ConfigDict, Field
 
-SCHEMA_VERSION = "1.0"
+SCHEMA_VERSION = "1.1"   # output schema; 1.1 added provenance fields and nullable semantics
 
 
 class StatementType(str, Enum):
@@ -111,6 +120,67 @@ class PageExtraction(BaseModel):
     issues: list[Issue]
     content_complete: bool = Field(description="False if any financial content on the page could "
                                                 "not be fully captured.")
+
+
+# --------------------------------------------------------------------------- common output
+
+BBox = list[float]  # [x0, y0, x1, y1] in pixels of the prepared image (see page record)
+
+
+class _Out(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+
+class OutputCell(_Out):
+    column_index: int
+    raw_text: str
+    status: CellStatus
+    value: float | None = None          # parsed by our code from raw_text, never by a model
+    bbox: BBox | None = None
+    confidence: float | None = None     # OCR recognition score; not a guarantee of accuracy
+    needs_review: bool = False
+
+
+class OutputRow(_Out):
+    label: str
+    note_ref: str | None
+    row_type: RowType | None            # None: not identified (local OCR)
+    cells: list[OutputCell]
+    bbox: BBox | None = None
+
+
+class OutputColumn(_Out):
+    column_index: int
+    header: str
+    period: str | None
+
+
+class OutputTable(_Out):
+    title: str | None
+    statement_type: StatementType | None
+    currency: str | None
+    unit: str | None
+    columns: list[OutputColumn]
+    rows: list[OutputRow]
+    continued_from_previous_page: bool | None
+    continues_on_next_page: bool | None
+    bbox: BBox | None = None
+    extraction_method: str | None = None
+
+
+class OutputPage(_Out):
+    statement_type: StatementType | None
+    statement_title: str | None
+    company_name: str | None
+    company_details: str | None
+    reporting_periods: list[str]
+    currency: str | None
+    unit: str | None
+    tables: list[OutputTable]
+    notes: list[Note]
+    issues: list[Issue]
+    content_complete: bool | None       # None: not assessed (local OCR)
+    extraction_method: str | None = None
 
 
 def _inline_refs(schema: dict) -> dict:

@@ -28,3 +28,8 @@ def logo_jpeg(tmp_path: Path) -> Path:
 def out_dir(tmp_path: Path) -> Path:
     return tmp_path / "output"
 
+
+@pytest.fixture(autouse=True)
+def _default_mode(monkeypatch):
+    """Tests choose their extraction mode explicitly; a local .env must not change it."""
+    monkeypatch.setenv("EXTRACTION_MODE", "gemini")
