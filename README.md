@@ -1,9 +1,27 @@
-# Financial Document Processing — Phase 1
+# Financial Document Processing — Phases 1 and 2
 
 - **Phase 1 (ingestion, `ingestion/`, `main.py`):** validates a customer-submitted PDF,
   inspects and classifies every page, extracts the best available page image and any native
   text, measures basic image quality, and writes a manifest. It runs entirely locally, with no
   AI models, OCR or network calls.
+- **Phase 2 (extraction, `extraction/`, `run_pipeline.py`):** corrects sideways and upside-down
+  pages with a small local model, decides with fixed rules what each page needs, and extracts
+  the financial data into schema-validated JSON for Phase 3 (Excel) with Gemini
+  (`gemini-3.5-flash-lite`). See [Phase 2](#phase-2--financial-data-extraction).
+
+## Run the complete pipeline
+
+1. Copy `.env.example` to `.env` and set `GEMINI_API_KEY`. Use a key from a **billing-enabled
+   (paid) Google project**: on the free tier Google uses submitted content to improve its
+   products, which is not acceptable for customer financial statements.
+2. Run:
+
+```bash
+.venv\Scripts\python run_pipeline.py --input samples/audited_financials_2081_82.pdf --output output/
+```
+
+This runs Phase 1, then Phase 2, and writes `output/<document_id>/extraction/extracted_document.json`.
+A repeat run reuses both the Phase 1 output and every unchanged page extraction.
 
 ## Install
 
@@ -12,7 +30,7 @@ Requires Python 3.10+ (developed and tested on 3.13, Windows 11).
 ```bash
 python -m venv .venv
 .venv\Scripts\activate            # Windows  (macOS/Linux: source .venv/bin/activate)
-pip install -r requirements.txt   # runtime: pypdfium2, Pillow, numpy
+pip install -r requirements.txt   # runtime: pypdfium2, Pillow, numpy (+ Phase 2: google-genai, onnxruntime, python-dotenv)
 pip install -r requirements-dev.txt   # only for running the tests
 ```
 
@@ -181,8 +199,10 @@ All are commercially compatible. Have legal review the bundled notices before di
 python -m pytest -q
 ```
 
-There are 37 tests. Synthetic fixtures are generated on the fly, and the benchmark samples
-in `samples/` are processed by the full pipeline and cross-checked with pypdf.
+There are 83 tests: 37 for Phase 1 and 46 for the Gemini pipeline (`test_extraction.py`).
+Synthetic fixtures are generated on the fly, and the benchmark samples in `samples/` are processed by the full pipeline and
+cross-checked with pypdf. Phase 2 tests use a fake Gemini client, so nothing is sent to an
+external API.
 
 | acceptance criterion | covered by |
 |---|---|
@@ -224,3 +244,176 @@ in `samples/` are processed by the full pipeline and cross-checked with pypdf.
   corrupted `startxref` offset processed normally. Truncated files (the benchmark cut to 60 %
   and to 3 KB) fail cleanly with `corrupted_pdf` and still get a `failed` manifest. A file
   that opens but lacks its final `%%EOF` gets a `missing_eof_marker` warning.
+
+---
+
+# Phase 2 — Financial data extraction
+
+Phase 2 reads an existing Phase 1 folder and never modifies any Phase 1 artifact.
+
+```
+images/ + text/ + manifest.json
+   │
+   ├─ 1. ORIENTATION  PP-LCNet_x1_0_doc_ori (ONNX, local) ─ sideways/upside-down → prepared_images/page_NN.png
+   ├─ 2. ROUTING      fixed Python rules on Phase 1 metadata → skip | text | image | image+text | image+ocr_hint
+   ├─ 3. CACHE        same inputs + model + prompt + schema → reuse earlier result, no API call
+   ├─ 4. GEMINI       google-genai, structured JSON output, temperature 0, ≤3 attempts on 408/429/5xx
+   ├─ 5. VALIDATE     Pydantic schema; figures parsed by our code; text-only results checked against the text
+   │                  → failed text-only result: ONE retry with the image
+   └─ 6. OUTPUT       extraction/page_NN.json + extraction/extracted_document.json
+```
+
+## Commands
+
+```bash
+# Phase 1 + Phase 2
+python run_pipeline.py --input statement.pdf --output output/
+
+# Phase 2 only, on an existing Phase 1 folder
+python run_pipeline.py --document-dir output/<document_id>
+
+# Orientation + routing only. Nothing is sent to Gemini; writes extraction/plan.json
+python run_pipeline.py --document-dir output/<document_id> --dry-run
+
+# Selected pages / ignore the cache
+python run_pipeline.py --document-dir output/<document_id> --pages 7,12 --force
+```
+
+Before extracting anything, the pipeline checks that the configured model is available to
+the key (`models.get`, which uses no tokens). A missing key, a rejected key or an unknown
+model stops with a clear message and exit code 2.
+
+## Orientation
+
+- **Model.** PaddlePaddle's standalone document orientation classifier, from its official ONNX
+  export (Apache-2.0, 6.8 MB, in `models/`). It is run with onnxruntime, so orientation does
+  not need PaddlePaddle. If the model file is
+  missing it is downloaded from a pinned URL and its SHA-256 is checked.
+- **Robustness.** Each page is classified at all four 90° rotations, and the aligned
+  probabilities are averaged.
+- **Certainty.** A page is corrected only when the average confidence is at least 0.60 and
+  its lead over the runner-up is at least 0.30. Otherwise the original image is used and the
+  page gets an `orientation_uncertain` warning.
+- **Lossless correction.** Corrections are exact 90° pixel rotations saved as PNG. JPEGs are
+  never recompressed, and pages that are already upright keep their original JPEG bytes,
+  which are what Gemini receives.
+- **No double rotation.** Phase 1 images already have the PDF `/Rotate` flag applied; Phase 2
+  only adds the content-based correction, and `pdf_rotation_already_applied` is recorded
+  next to it.
+
+**Benchmark result:** all 5 sideways pages are corrected, and none of the other 33 pages is
+changed.
+
+| sample | corrected pages |
+|---|---|
+| sample 1 (`audited_financials_2081_82.pdf`) | 7 and 12 (90°) |
+| sample 2 (`audit_report_81_82.pdf`) | 6, 7 and 14 (270°) |
+
+The lowest-confidence correct call scored 0.68.
+
+## Routing rules (no LLM)
+
+| Phase 1 type | condition | route |
+|---|---|---|
+| any | no text and < 0.05 % dark pixels | **skip** (blank) |
+| digital | narrative (< 6 figures) or table rows keep labels and a consistent column count | **text** |
+| digital | figures split from labels (> 20 % of figure lines unlabelled) or inconsistent columns | **image+text** |
+| digital | no text, or < 40 characters with vector graphics or images | **image** |
+| scanned | — | **image** |
+| scanned_ocr | OCR layer ≥ 50 characters | **image+ocr_hint** (the OCR text is labelled unreliable; the image is authoritative) |
+| mixed | — | **image+text** |
+
+Pages are never skipped just for lacking text: a scan with ink is always sent.
+
+**Text-only fallback.** A text-only result is retried once with the page image if any of
+these is true:
+- it fails schema validation;
+- the model reports `content_complete: false`;
+- fewer than 80 % of the text layer's figures were extracted;
+- more than 10 % of the extracted figures do not appear in the text.
+
+## Extracted data
+
+`schema.py` defines a single Pydantic model. It is sent to Gemini as the response JSON
+Schema and is also used to validate each answer.
+
+- **Per page:** statement type, title, company name and details, reporting periods,
+  currency, unit, tables, notes, issues, and `content_complete`.
+- **Tables:** columns (the header as printed, plus its period) and rows (label, note
+  reference, and type: heading, line item, subtotal or total), with one cell per column.
+- **Cells:** each holds `raw_text` exactly as printed and a `status`: `number`, `zero`,
+  `dash`, `blank`, `text`, `unreadable`, `ambiguous` or `missing`.
+
+The model never calculates. `value` is parsed by `validation.parse_amount` from the printed
+text, and the parser handles:
+- `1,23,456.78` grouping;
+- `(1,234)`, `-1,234` and `1,234-` as negatives;
+- currency markers, a trailing `%`, and Devanagari digits.
+
+A figure that can't be parsed is downgraded to `ambiguous` and reported, never guessed.
+
+**Traceability.** In `extracted_document.json`:
+- every table carries `page_number` and `source_image`;
+- every note and issue carries `page_number`;
+- companies and reporting periods list the pages they appear on.
+
+Each `extraction/page_NN.json` holds the full record for its page:
+- route and reason, fallback used or not, orientation details;
+- the input files with their hashes;
+- model, prompt and schema versions, and the cache key;
+- token usage per call (input, output, thinking), retries and estimated cost;
+- warnings, status, and the extracted data.
+
+## Cost and reuse
+
+**Cost estimate.** input tokens × $0.30 + (output + thinking tokens) × $2.50, per 1M tokens.
+These are Google's paid Standard rates for `gemini-3.5-flash-lite` (Dec 2026); they can be
+overridden in `.env`.
+
+**Totals.** `extracted_document.json` adds up this run's API calls, retries, tokens and cost.
+
+**Reuse.** A page is not re-sent when its cache key is unchanged. The key is a hash of the
+model, the prompt fingerprint, the schema fingerprint, the route, the image bytes, the text,
+and the thinking and media-resolution settings. `--force` overrides this.
+
+## Privacy
+
+- Logs contain page numbers, routes, statuses, token counts and HTTP status codes only.
+  They contain no document text, figures or API key.
+- API error bodies are not logged, because they can echo request content.
+- `.env`, `output/` and `samples/` are in `.gitignore`.
+- `--dry-run` checks everything except the API call.
+
+## Spreadsheet-ready cells
+
+`extracted_document.json` also has a flat **`cells`** list, one entry per table cell, ready
+for Phase 3: page, table, statement type, row label, note, row type, column header, period,
+`raw_text`, status, parsed `value`, `needs_review` (status `ambiguous`, `unreadable` or
+`missing`) and source image. `totals.cells_needing_review` counts the flagged cells, and each
+page records its orientation, Gemini and total time.
+
+## Phase 2 dependencies and licences
+
+| package | licence |
+|---|---|
+| google-genai (official Gemini SDK) | Apache-2.0 |
+| onnxruntime | MIT |
+| python-dotenv | BSD-3-Clause |
+| pydantic (installed by google-genai) | MIT |
+| PP-LCNet_x1_0_doc_ori model weights | Apache-2.0 |
+
+## Phase 2 status and limitations
+
+- **Live API: tested on 6 pages only** (to limit cost, $0.07 in total). The first live call
+  exposed a schema bug that the mocked tests could not catch: a field named `title` was
+  stripped as JSON-Schema metadata, so the API rejected the schema with HTTP 400. It is fixed
+  and covered by a test. A full-document run has not been done yet.
+- **Optional settings.** `GEMINI_THINKING_LEVEL` and `GEMINI_MEDIA_RESOLUTION` are left at
+  the model's defaults. For dense, small-print tables, `MEDIA_RESOLUTION_HIGH` may improve
+  accuracy at a higher cost per image. Compare both on a hand-verified sample.
+- **No live check on low-resolution scans.** Many pages are only 77 DPI. Inspect the
+  `issues`, `ambiguous` and `unreadable` cells on the first live run.
+- **Routing thresholds are heuristics.** They come from the two scanned benchmarks and
+  synthetic digital pages, and should be re-tuned on real digital bank documents.
+- **Sequential processing.** Pages are processed one at a time, which keeps rate limits
+  simple. Parallel calls are an easy later optimisation.
