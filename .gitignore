@@ -4,6 +4,7 @@
 # Customer documents and everything derived from them
 output/
 samples/
+*.xlsx
 
 # Python / tooling
 .venv/
