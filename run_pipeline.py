@@ -7,6 +7,7 @@
 
 With more than one document (or --case), the documents are merged into
 output/cases/<case_id>/case.json, which assigns each fiscal year to its best source.
+--spreadsheet then fills the bank's template: output/cases/<case_id>/<case_id>_spread.xlsx.
 """
 
 from __future__ import annotations
@@ -102,6 +103,8 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--output", "-o", type=Path, default=Path("output"), help="Output root.")
     parser.add_argument("--document-id", help="Document folder name (with a single --input).")
     parser.add_argument("--case", help="Case name for merging several documents (default: the company).")
+    parser.add_argument("--spreadsheet", action="store_true",
+                        help="Fill the spreadsheet template from the case (see fill_spreadsheet.py).")
     parser.add_argument("--pages", help="Only these pages, e.g. '7,12' or '1-5' (single document only).")
     parser.add_argument("--dry-run", action="store_true",
                         help="Orientation and routing only; writes plan.json and calls no API.")
@@ -135,10 +138,15 @@ def main(argv: list[str] | None = None) -> int:
         return 2
 
     ok = all(d["status"] in ("completed", "planned") for _, d in results)
-    if not args.dry_run and (n_docs > 1 or args.case):
+    if not args.dry_run and (n_docs > 1 or args.case or args.spreadsheet):
         case = build_case(results, args.case, args.output)
         print_case(case)
         ok = ok and case["status"] != "failed"
+        if args.spreadsheet:
+            from fill_spreadsheet import print_report
+            from spreadsheet import fill_spreadsheet
+            case_file = Path(case["case_file"])
+            print_report(fill_spreadsheet(case, case_file.parent / f"{case['case_id']}_spread.xlsx"))
     return 0 if ok else 1
 
 

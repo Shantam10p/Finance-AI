@@ -1,0 +1,445 @@
+# How extracted statement lines are placed into the bank's spreadsheet template.
+#
+# Edit this file to change where a line goes; re-run fill_spreadsheet.py (no API cost).
+#
+# Matching: every line item of the selected document's balance sheet and profit and loss
+# statement is matched against the rules below, in order; the first match wins. "match" holds
+# regular expressions tested against the whole label, lower-cased, with "&" read as "and" and
+# punctuation removed (so "Trade & Other Payables" is "trade and other payables").
+#
+#   target     "Sheet | Row label" in the template (add "@ row" if a label appears twice), or
+#              "Sheet | slot: Row label" for the unlabelled "other" rows summed into that row.
+#   statement  "income" (profit and loss) or "position" (balance sheet).
+#   sign       -1 to enter the figure negative (e.g. accumulated depreciation). Default +1.
+#   expand     true: when the line's note breaks it down and ties to it, place the note's
+#              lines instead (each matched by these same rules); otherwise use this target.
+#   special    "fixed_assets": cost by asset class and accumulated depreciation from the
+#              property, plant and equipment note (see [fixed_assets]).
+#   signed     true: keep a profit-and-loss figure's printed sign. Otherwise income and expense
+#              lines are entered as positive amounts, because the template subtracts costs.
+#
+# Balance-sheet lines are matched only to rules on their own side: "Assets" targets for lines
+# above the document's total assets / liabilities heading, the other sheet for lines below it.
+#
+# Lines that match no rule are listed on the Review sheet; nothing is dropped silently.
+# Choices marked DECIDE follow the analyst's sample workbook and are worth confirming.
+
+[template]
+input_sheets = ["P&L", "Assets", "Liabilities & NW Recon"]
+label_column = "B"
+first_value_column = "C"
+column_step = 2
+last_value_column = "BC"
+first_data_row = 6
+header_sheet = "P&L"
+basis_row_label = "Audited/Unaudited/Projections"
+date_row_label = "Date"
+unused_basis = "NA"
+cover_sheet = "Cover Sheet"
+cover_cells = { customer = "C4", customer_group = "C6", credit_grade = "C8", consolidated = "C10", currency = "C12", amount_in = "C14" }
+
+[output]
+scale = 1000                 # template figures are in thousands ("Amount In: 000s")
+amount_in_label = "000s"
+rounding = "none"            # "none": exact thousands (totals stay exact; cells display whole numbers)
+                             # "line": round every filled cell to a whole number, like a manual entry
+date_label = "FY {fiscal_year}"
+basis_labels = { audited = "Audited", provisional = "Provisional", unaudited = "Unaudited", projected = "Projected", unknown = "Unaudited" }
+highlight = "FFF2CC"         # light fill on every cell the pipeline filled; "" for none
+tolerance = 0.5              # in template units (thousands): differences up to this are rounding
+
+# Lines that are not inputs (appropriation and reconciliation lines printed with the P&L).
+ignore = [
+  "opening (reserves?|retained earnings?|balance)",
+  "retained earnings at (the )?(start|beginning|end) of (the )?year",
+  "allocation to reserves?",
+  "balance (brought|carried) forward",
+  "(transfer(red)? )?to (general )?reserves?",
+]
+
+# ----------------------------------------------------------------------------- profit and loss
+
+[[rule]]
+target = "P&L | Gross Sales/Revenue/Income"
+statement = "income"
+match = ["(net |gross )?(sales|revenue|turnover)( revenue)?( from operations?)?( and other operating revenue)?",
+         "revenue from contracts? with customers", "sale of (goods|products|services)", "rendering of services",
+         "total incoming resources", "income from operations?"]
+
+[[rule]]
+target = "P&L | Less:Duty/Excise/Commissions"
+statement = "income"
+match = ["(less )?(excise|customs) duty", "sales returns?( and allowances)?", "trade discounts?"]
+
+[[rule]]
+target = "P&L | Cost of Material Consumed/Sales"
+statement = "income"
+match = ["cost of (sales|revenue|goods sold|goods( and)? services? sold|goods services sold|materials? consumed|trading goods sold)",
+         "(raw )?materials? consumed", "purchases?( of (stock in trade|goods|materials?))?",
+         "changes? in inventor(y|ies).*"]
+
+[[rule]]
+target = "P&L | Direct Labour"
+statement = "income"
+match = ["direct (labou?r|wages)( costs?)?"]
+
+[[rule]]
+# DECIDE: the sample workbook places distribution costs here.
+target = "P&L | Other Direct Costs"
+statement = "income"
+match = ["distribution (costs?|expenses?)", "direct (costs?|expenses?)", "other direct (costs?|expenses?)",
+         "manufacturing (costs?|expenses?)"]
+
+[[rule]]
+target = "P&L | Royalty"
+statement = "income"
+match = ["royalt(y|ies)( expenses?)?"]
+
+[[rule]]
+target = "P&L | Interest Income"
+statement = "income"
+match = ["interest income", "financ(e|ial) income", "income from (investments?|deposits?)", "dividend income"]
+
+[[rule]]
+target = "P&L | Profit/(Loss) on sale of assets"
+statement = "income"
+signed = true
+match = ["(gain|profit|loss)( or loss)? on (the )?(sale|disposal) of (assets?|property.*|equipment|fixed assets?|investments?)"]
+
+[[rule]]
+target = "P&L | Other Operating Income"
+statement = "income"
+match = ["other (operating )?income", "other operating revenue", "miscellaneous income", "incentive income",
+         "rental income", "commission income"]
+
+[[rule]]
+target = "P&L | Depreciation"
+statement = "income"
+match = ["depreciation( and (amorti[sz]ation|impairment))?( expenses?)?( of property.*)?",
+         "depreciation (and|&) amorti[sz]ation expenses?"]
+
+[[rule]]
+target = "P&L | Amortisation"
+statement = "income"
+match = ["amorti[sz]ation( of intangible assets?)?( expenses?)?"]
+
+[[rule]]
+target = "P&L | Indirect Salaries/Wages/Staff Benefits"
+statement = "income"
+match = ["employee(s)?( salaries and)? benefits?( expenses?)?", "(staff|employee|personnel) (costs?|expenses?)",
+         "salar(y|ies)( and (wages|allowances|benefits))?( expenses?)?", "wages( and salar(y|ies))?"]
+
+[[rule]]
+target = "P&L | Insurance"
+statement = "income"
+match = ["insurance( expenses?| premiums?)?"]
+
+[[rule]]
+target = "P&L | Marketing/Advertisement/Promotion"
+statement = "income"
+match = ["(marketing|advertis(e)?ments?|advertising|promotion|business promotion)( and \\w+)?( expenses?)?"]
+
+[[rule]]
+target = "P&L | Selling and Distribution Expenses"
+statement = "income"
+match = ["selling( and distribution)? (costs?|expenses?)", "selling expenses?"]
+
+[[rule]]
+target = "P&L | Provision for doubful debts"
+statement = "income"
+match = ["(provision for |allowance for )?(doubtful|bad) debts?( written off)?( expenses?)?", "impairment (loss )?on (trade )?receivables?"]
+
+[[rule]]
+# DECIDE: the sample workbook adds administrative and other expenses together here.
+target = "P&L | Other Administration Expenses"
+statement = "income"
+match = ["(general and )?administrati(ve|on)( and other)?( expenses?| expenditures?| costs?)?",
+         "other (operating )?(expenses?|expenditures?|costs?)", "office (and administrative )?expenses?"]
+
+[[rule]]
+target = "P&L | Interest"
+statement = "income"
+match = ["financ(e|ial|ials) (costs?|expenses?|charges?)", "interest( expenses?| costs?| paid)?( on .*)?",
+         "borrowing costs?"]
+
+[[rule]]
+target = "P&L | Provision for staff bonus"
+statement = "income"
+match = ["(provision for )?(staff|employee) bonus( provision| expenses?)?"]
+
+[[rule]]
+target = "P&L | Extra-ordinary Income"
+statement = "income"
+signed = true
+match = ["extra ?ordinary (income|gains?)"]
+
+[[rule]]
+target = "P&L | Extra-ordinary Expenses"
+statement = "income"
+signed = true
+match = ["extra ?ordinary (expenses?|loss(es)?|items?)"]
+
+[[rule]]
+target = "P&L | Income Tax"
+statement = "income"
+match = ["(income )?tax( expenses?)?", "(current|deferred) tax( expenses?| income)?", "income tax expenses?",
+         "provision for (income )?tax"]
+
+# ----------------------------------------------------------------------------- balance sheet: assets
+
+[[rule]]
+target = "Assets | Cash+Liquid Investments"
+statement = "position"
+match = ["cash( and (cash equivalents?|bank( balances?)?|at bank))?", "cash (at|in) (bank|hand)( and in hand)?",
+         "bank balances?", "short term (investments?|deposits?)", "fixed deposits?"]
+
+[[rule]]
+# DECIDE: the sample workbook puts advances to suppliers ("other current assets") into trade debtors.
+target = "Assets | Trade Debtors"
+statement = "position"
+match = ["trade( and other)? receivables?", "(sundry |trade )?debtors", "accounts? receivables?",
+         "bills receivables?", "other current assets?", "advances? to suppliers?"]
+
+[[rule]]
+# DECIDE: without a note breakdown, the sample workbook enters all inventories as raw materials.
+target = "Assets | Raw materials"
+statement = "position"
+expand = true
+match = ["inventor(y|ies)", "stocks?", "closing stocks?"]
+
+[[rule]]
+target = "Assets | Raw materials"
+statement = "position"
+match = ["raw materials?( and (consumables|stores|packing materials?))?", "stores and spares"]
+
+[[rule]]
+target = "Assets | WIP"
+statement = "position"
+match = ["work in (progress|process)"]
+
+[[rule]]
+target = "Assets | Finished Goods"
+statement = "position"
+match = ["finished goods( and goods for sale( use)?)?", "goods for (sale|resale)", "stock in trade", "trading goods"]
+
+[[rule]]
+target = "Assets | VAT refundable"
+statement = "position"
+match = ["vat (receivable|refundable)( excess vat paid.*)?", "excess vat paid"]
+
+[[rule]]
+target = "Assets | Other Operating Current Assets"
+statement = "position"
+match = ["current tax assets?", "advance (income )?tax( paid)?", "tds receivables?", "prepaid (expenses?|insurance)",
+         "previous year excess tax"]
+
+[[rule]]
+target = "Assets | Advances"
+statement = "position"
+match = ["(loans and )?advances?( and deposits)?( to (staff|employees?))?", "prepayments?"]
+
+[[rule]]
+target = "Assets | Deposit"
+statement = "position"
+match = ["(security |refundable )?deposits?( paid)?"]
+
+[[rule]]
+target = "Assets | Gross Fixed Assets"
+statement = "position"
+special = "fixed_assets"
+match = ["property plant and equipments?( net)?", "fixed assets?( net)?", "tangible (fixed )?assets?"]
+
+[[rule]]
+# DECIDE: the sample workbook enters intangible assets (carrying amount) here, inside gross fixed assets.
+target = "Assets | Others (Intangible Assets)"
+statement = "position"
+match = ["intangible assets?( net)?", "software"]
+
+[[rule]]
+target = "Assets | slot: Other Non Current Assets"
+statement = "position"
+match = ["(long term )?investments?( property)?", "deferred tax assets?", "biological assets?",
+         "other non current assets?", "capital work in progress", "long term (deposits?|advances?|receivables?)"]
+
+[[rule]]
+target = "Assets | Preliminary Expenses"
+statement = "position"
+match = ["preliminary expenses?( not written off)?"]
+
+# ----------------------------------------------------------------------------- balance sheet: liabilities
+
+[[rule]]
+target = "Liabilities & NW Recon | Overdraft and Short Term Debt"
+statement = "position"
+match = ["(bank )?overdrafts?( loans?)?", "short term (loans?|borrowings?)( and (borrowings?|loans?))?",
+         "cash credits?( loans?)?", "demand loans?", "trust receipt loans?", "import loans?"]
+
+[[rule]]
+target = "Liabilities & NW Recon | Current Portion of Long-Term Debt"
+statement = "position"
+match = ["current (portion|maturit(y|ies)) of (long term )?(debts?|loans?|borrowings?)"]
+
+[[rule]]
+target = "Liabilities & NW Recon | Trade Creditors"
+statement = "position"
+match = ["trade( and other)? payables?", "(sundry |trade )?creditors( for .*)?", "accounts? payables?",
+         "bills payables?"]
+
+[[rule]]
+# DECIDE: the sample workbook enters the tax provision (printed as "Provisions") here.
+target = "Liabilities & NW Recon | Prov for Tax"
+statement = "position"
+match = ["current tax liabilit(y|ies)", "provisions? for (income )?tax(ation)?", "income tax (payable|liabilit(y|ies))",
+         "provisions?"]
+
+[[rule]]
+target = "Liabilities & NW Recon | Employee Benefits"
+statement = "position"
+match = ["employee benefits?( liabilit(y|ies)| obligations?)?", "(salary|salaries|bonus|gratuity) payables?",
+         "provision for (gratuity|leave|bonus)"]
+
+[[rule]]
+target = "Liabilities & NW Recon | Deposits"
+statement = "position"
+match = ["(customer |security )?deposits?( received)?"]
+
+[[rule]]
+# DECIDE: deferred tax liability. The sample workbook used this row for FY 2081/82 and
+# "Deposits" for FY 2082/83; this rule uses this row for every year.
+target = "Liabilities & NW Recon | Payables/Provisions"
+statement = "position"
+match = ["other current liabilit(y|ies)", "other payables?", "interest payables?", "accrued (expenses?|liabilit(y|ies))",
+         "deferred tax liabilit(y|ies)", "advances? (from|received from) customers?", "duties and taxes payables?",
+         "statutory (dues|liabilit(y|ies))"]
+
+[[rule]]
+target = "Liabilities & NW Recon | Working Capital Term Loan"
+statement = "position"
+match = ["(permanent )?working capital (term )?loans?"]
+
+[[rule]]
+target = "Liabilities & NW Recon | Term Loans"
+statement = "position"
+expand = true
+match = ["(bank|term|secured) loans?( from banks?)?", "term loans? from banks?", "hire purchase( loans?)?",
+         "vehicle loans?", "long term (loans?|borrowings?)( from banks?)?", "loans? and borrowings?", "borrowings?"]
+
+[[rule]]
+target = "Liabilities & NW Recon | Debentures"
+statement = "position"
+match = ["debentures?", "bonds?"]
+
+[[rule]]
+target = "Liabilities & NW Recon | Redeemable Preference Shares"
+statement = "position"
+match = ["(redeemable )?preference shares?( capital)?"]
+
+[[rule]]
+target = "Liabilities & NW Recon | Unsubordinated Promoters Loan"
+statement = "position"
+match = ["other long term loans?", "advances? from (directors?|promoters?|shareholders?)",
+         "loans? from (directors?|promoters?|shareholders?|related part(y|ies))", "unsecured loans?"]
+
+[[rule]]
+target = "Liabilities & NW Recon | slot: Other Longterm Ops. Liabilities"
+statement = "position"
+match = ["other non current liabilit(y|ies)", "long term provisions?", "deferred (income|revenue)"]
+
+[[rule]]
+target = "Liabilities & NW Recon | Equity"
+statement = "position"
+match = ["(paid up |issued |registered )?(share|equity) capital", "capital", "registered capital"]
+
+[[rule]]
+target = "Liabilities & NW Recon | Capital Reserve"
+statement = "position"
+match = ["capital reserves?", "share premium( account)?"]
+
+[[rule]]
+target = "Liabilities & NW Recon | General Reserve"
+statement = "position"
+match = ["general reserves?"]
+
+[[rule]]
+target = "Liabilities & NW Recon | Other Reserves"
+statement = "position"
+match = ["(revaluation|other|fair value|hedging|statutory) reserves?"]
+
+[[rule]]
+# Typed only in the first year; later years are the template's roll-forward formula
+# (previous retained earnings + transfers + profit after tax), which is checked instead.
+target = "Liabilities & NW Recon | Retained Earnings"
+statement = "position"
+expand = true
+match = ["retained earnings?", "reserves? and surplus", "accumulated (profits?|loss(es)?)",
+         "profit and loss (account|balance)"]
+
+# ----------------------------------------------------------------------------- fixed assets note
+
+[fixed_assets]
+# The property, plant and equipment note: columns are asset classes, rows are dated balances
+# inside "cost" and "accumulated depreciation" sections.
+note_title = ["property plant and equipments?", "fixed assets?", "tangible assets?"]
+cost_section = ["cost.*", "gross (block|carrying amount).*"]
+depreciation_section = ["accumulated depreciation.*", "depreciation.*"]
+depreciation_target = "Assets | Accumulated Depreciation"
+other_target = "Assets | Other Equipment"           # asset classes matching nothing below
+classes = [
+  { target = "Assets | Land", match = ["land( and site development)?", "freehold land"] },
+  { target = "Assets | Building Structure", match = ["buildings?( and structures?)?", "building structures?", "factory buildings?"] },
+  { target = "Assets | Vehicle", match = ["vehicles?", "motor vehicles?", "trucks?"] },
+  { target = "Assets | Furnitures & Fixtures", match = ["furnitures?( and fixtures?)?", "furniture fixtures?"] },
+  { target = "Assets | Other Equipment", match = ["office equipments?", "(plant and )?(machinery|equipments?)", "computers?( and accessories)?", "electrical .*"] },
+]
+skip_columns = ["total", "total .*", "grand total"]
+
+# ----------------------------------------------------------------------------- checks
+
+# Template totals (computed from the filled inputs with the template's own formulas) compared
+# with the totals printed in the document. "zero" checks must come out at 0.
+[[check]]
+name = "Balance sheet balances"
+cell = "Assets | Difference"
+zero = true
+
+[[check]]
+name = "Total assets"
+cell = "Assets | Total Assets"
+statement = "position"
+match = ["total assets?"]
+
+[[check]]
+name = "Total equity and liabilities"
+cell = "Liabilities & NW Recon | Total Net Worth + Liabilities"
+statement = "position"
+match = ["total (equity and liabilities|liabilities and (equity|shareholders funds?|reserves?))", "total (capital and )?liabilities and net worth"]
+
+[[check]]
+name = "Total equity"
+cell = "Liabilities & NW Recon | Total Net Worth"
+statement = "position"
+match = ["total (equity|shareholders funds?|net worth)", "share ?holders funds?"]
+
+[[check]]
+name = "Retained earnings (roll-forward)"
+cell = "Liabilities & NW Recon | Retained Earnings"
+statement = "position"
+match = ["retained earnings?", "reserves? and surplus"]
+
+[[check]]
+name = "Revenue"
+cell = "P&L | Net Sales/Revenue/Income"
+statement = "income"
+match = ["(net )?(sales|revenue)( from operations?)?", "total incoming resources", "revenue from contracts? with customers"]
+
+[[check]]
+name = "Profit before tax"
+cell = "P&L | Profit Before Tax (PBT)"
+statement = "income"
+match = ["(net )?(profit|surplus)( deficit)?( loss)? before (income )?tax(ation)?", "net surplus deficit before taxation"]
+
+[[check]]
+name = "Profit after tax"
+cell = "P&L | Profit After Tax (PAT)"
+statement = "income"
+match = ["(net )?(profit|surplus)( deficit)?( loss)? (for|after) (the )?(year|tax)", "surplus deficit for the year", "profit for the year"]

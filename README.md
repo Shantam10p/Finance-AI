@@ -1,4 +1,4 @@
-# Financial Document Processing — Phases 1 and 2
+# Financial Document Processing — Phases 1 to 3
 
 - **Phase 1 (ingestion, `ingestion/`, `main.py`):** validates a customer-submitted PDF,
   inspects and classifies every page, extracts the best available page image and any native
@@ -8,6 +8,10 @@
   pages with a small local model, decides with fixed rules what each page needs, and extracts
   the financial data into schema-validated JSON for Phase 3 (Excel) with Gemini
   (`gemini-3.5-flash-lite`). See [Phase 2](#phase-2--financial-data-extraction).
+- **Phase 3 (spreadsheet, `spreadsheet/`, `fill_spreadsheet.py`):** fills the bank's credit
+  spreading template from the extracted figures, keeping every template formula, and adds a
+  Sources sheet (where each number came from) and a Review sheet (checks and open items).
+  See [Phase 3](#phase-3--filling-the-spreadsheet-template).
 
 ## Run the complete pipeline
 
@@ -30,7 +34,8 @@ provisional ones) are processed together and merged into one case:
 .venv\Scripts\python run_pipeline.py --input samples/audited_2081_82.pdf samples/provisional_2082_83.pdf --case rajshree
 ```
 
-See [Several documents: cases](#several-documents-cases).
+See [Several documents: cases](#several-documents-cases). Add `--spreadsheet` to also fill the
+bank's template: `output/cases/<case>/<case>_spread.xlsx`.
 
 ## Install
 
@@ -208,9 +213,9 @@ All are commercially compatible. Have legal review the bundled notices before di
 python -m pytest -q
 ```
 
-There are 121 tests: 37 for Phase 1, 46 for the Gemini pipeline (`test_extraction.py`), 35
-for fiscal years, units and multi-document cases (`test_case.py`) and 3 for the benchmark
-scorer (`test_benchmark.py`). Synthetic fixtures are generated on the
+There are 134 tests: 37 for Phase 1, 46 for the Gemini pipeline (`test_extraction.py`), 35
+for fiscal years, units and multi-document cases (`test_case.py`), 13 for the spreadsheet
+(`test_spreadsheet.py`) and 3 for the benchmark scorer (`test_benchmark.py`). Synthetic fixtures are generated on the
 fly, and the benchmark samples in `samples/` are processed by the full pipeline and
 cross-checked with pypdf. Phase 2 tests use a fake Gemini client, so nothing is sent to an
 external API.
@@ -520,11 +525,12 @@ code path. Their code is in the git history (commit `bc6d1d2`).
   2.5 Flash-Lite is legacy; 3.8 Flash costs 1.5–3× more with no figure errors left to fix.
   Batch or Flex processing would halve the cost where results are not needed at once.
 
-## Phase 2 dependencies and licences
+## Phase 2 and 3 dependencies and licences
 
 | package | licence |
 |---|---|
 | google-genai (official Gemini SDK) | Apache-2.0 |
+| openpyxl (Phase 3, spreadsheet) | MIT |
 | onnxruntime | MIT |
 | python-dotenv | BSD-3-Clause |
 | pydantic (installed by google-genai) | MIT |
@@ -545,3 +551,91 @@ code path. Their code is in the git history (commit `bc6d1d2`).
   synthetic digital pages, and should be re-tuned on real digital bank documents.
 - **Sequential processing.** Pages are processed one at a time, which keeps rate limits
   simple. Parallel calls are an easy later optimisation.
+
+---
+
+# Phase 3 — Filling the spreadsheet template
+
+```bash
+# Everything: extract both documents, merge them, fill the template
+python run_pipeline.py --input audited.pdf provisional.pdf --case <case> --spreadsheet
+
+# Re-fill from an existing case (no API calls; use after editing spreadsheet/mapping.toml)
+python fill_spreadsheet.py --case output/cases/<case>/case.json
+```
+
+Output: `output/cases/<case>/<case>_spread.xlsx`, plus `<case>_spread.json` with the same
+checks and open items for programs.
+
+**The template.** `templates/credit_spread_template.xlsx` is the bank's workbook with only
+its labels and formulas: no customer figures, names or projections. It was built from a
+filled copy with `python fill_spreadsheet.py --make-master <filled copy>.xlsx`, which clears
+typed figures, analysts' own formulas (projections such as `=O8+O8*15%`, hand arithmetic such
+as `=158638-97125`) and the customer name, and keeps every template formula. Rebuild it the
+same way if the bank changes the template.
+
+**What gets filled, and what calculates itself.** Each cell is classified on its own, because
+the template mixes both kinds in one row:
+
+| | examples | the fill |
+|---|---|---|
+| template formula | Net Sales, Total Operating Expenses, Total Assets, Profit After Tax, the whole Cash Flow, Ratios and Summary sheets | never written; Excel calculates it when the file opens |
+| first-year-only input | Retained Earnings: typed in the first column; later columns are the template's roll-forward (previous + profit for the year) | written in the first column only; later years are checked against the document |
+| input | Gross Sales, Cost of Material, Depreciation, Trade Debtors, Land, Term Loans, ... | written |
+| "other" rows | unlabelled rows summed into Other Non Current Assets, Other Long Term Loans, Other Longterm Ops. Liabilities | written with the printed label |
+
+A row is a formula row when most of its year columns hold formulas that refer to other cells.
+The writer also refuses to overwrite any formula, so a wrong rule cannot break the workbook.
+
+**Columns.** One column per fiscal year, oldest first (C, E, G, ...), each from the source
+document the case selected for that year, with its basis ("Audited", "Provisional", ...) and
+"FY 2081/82" in the header rows. Years whose source has no statement figures (e.g. an empty
+comparative column) are left out. The cover sheet gets the customer, consolidation, currency
+and "000s".
+
+**Placement rules** (`spreadsheet/mapping.toml`, editable without code):
+- Each balance-sheet and profit-and-loss line item of the selected document is matched by its
+  printed label to one template row (regular expressions on the normalised label). Several
+  lines can add into one row (administrative + other expenses; current + deferred tax).
+- Balance-sheet lines match only rules on their own side, so "Deposits" is an asset above the
+  total-assets line and a liability below it.
+- `expand`: a combined line (e.g. "Loans and borrowings") is replaced by its note's lines
+  (hire purchase -> Term Loans, permanent working capital loan -> Working Capital Term Loan),
+  but only when the note ties to the line and every note line has a rule.
+- Fixed assets: cost by asset class and accumulated depreciation come from the property,
+  plant and equipment note, used only when cost less depreciation ties to the balance sheet.
+  Without such a note the net amount is entered in one row and flagged.
+- Profit-and-loss costs are entered positive (the template subtracts them); a cost printed
+  in brackets is converted and noted.
+- Opening reserves and similar appropriation lines are ignored on purpose and listed.
+- A line no rule matches is listed on the Review sheet, never dropped.
+- Rules marked `DECIDE` follow the analyst's sample workbook and should be confirmed by the
+  credit team (e.g. distribution costs as direct costs, advances to suppliers in trade
+  debtors, deferred tax liability under Payables/Provisions).
+
+**Units and rounding.** Amounts are printed figures x the stated unit, divided by 1,000 for
+the template. `rounding = "none"` (default) keeps exact thousands, so totals match the
+document exactly and cells still display whole numbers; `"line"` rounds each cell like a
+manual entry.
+
+**Checks.** After filling, the template's own formulas are calculated (`formula.py`, which
+handles + - * /, cell references and SUM; anything else is reported as not evaluated) and
+compared with the printed totals: the balance sheet must balance, and total assets, total
+equity and liabilities, total equity, revenue, profit before and after tax and the
+retained-earnings roll-forward must match the document. Results are on the Review sheet.
+
+**Sources sheet.** One row per placed figure: cell, template row, value, document, page,
+printed label, printed figure and the rule used. **Review sheet:** checks, the columns and
+their sources, lines not placed, figures that differ between documents, cells the extraction
+marked ambiguous/unreadable/missing, assumptions, and lines deliberately not used. Filled cells
+are tinted light yellow.
+
+**Result on the sample.** Filled from the audited report's extracted pages, the FY 2081/82
+column matches 26 of the analyst's 27 typed figures within 1 (thousand), and every check
+passes. The difference is accumulated depreciation: 410.5 from the fixed-asset note (which
+ties to net PPE) against 413 typed by the analyst, who used the P&L charge including
+software amortisation.
+
+**Library.** openpyxl (MIT) edits the template in place without Excel. It does not calculate
+formulas; the workbook is flagged to recalculate fully when opened.
+

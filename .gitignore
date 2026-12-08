@@ -5,6 +5,8 @@
 output/
 samples/
 *.xlsx
+# ...except the blank master template (labels and formulas only, no customer data)
+!templates/*.xlsx
 
 # Python / tooling
 .venv/
