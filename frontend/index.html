@@ -1,0 +1,65 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>Finance AI · Credit spreading</title>
+  <link rel="stylesheet" href="styles.css">
+  <script src="app.js" defer></script>
+</head>
+<body>
+  <header>
+    <h1>Credit spreading</h1>
+    <label class="key">API key
+      <input id="api-key" type="password" autocomplete="off" placeholder="X-API-Key">
+    </label>
+  </header>
+
+  <main>
+    <!-- 1. Upload -->
+    <section id="upload-card" class="card">
+      <h2>Upload financial statements</h2>
+      <p class="hint">PDFs of one customer, e.g. last year's audited and this year's provisional statements.</p>
+      <label id="dropzone" class="dropzone">
+        <input id="file-input" type="file" accept="application/pdf,.pdf" multiple hidden>
+        <strong>Drop PDFs here</strong> or click to choose
+      </label>
+      <ul id="file-list" class="file-list"></ul>
+      <button id="start" class="primary" disabled>Process documents</button>
+      <p class="hint small">Pages are read by Gemini. Pages already processed are reused at no cost.</p>
+    </section>
+
+    <!-- 2. Progress -->
+    <section id="progress-card" class="card" hidden>
+      <div class="progress-head">
+        <h2>Processing</h2>
+        <span id="percent" class="percent">0%</span>
+      </div>
+      <div id="bar" class="bar" role="progressbar" aria-valuemin="0" aria-valuemax="100" aria-valuenow="0"
+           aria-labelledby="status-text">
+        <div id="bar-fill" class="bar-fill"></div>
+      </div>
+      <p id="status-text" class="status-text" aria-live="polite">Starting…</p>
+      <p id="status-detail" class="status-detail"></p>
+      <ol id="steps" class="steps">
+        <li data-step="upload">Upload</li>
+        <li data-step="extracting">Read statements</li>
+        <li data-step="building_case">Combine years</li>
+        <li data-step="filling_spreadsheet">Fill spreadsheet</li>
+      </ol>
+      <p id="error" class="error" hidden></p>
+      <div class="actions top-gap"><button id="again-from-error" hidden>Try again</button></div>
+    </section>
+
+    <!-- 3. Result -->
+    <section id="result-card" class="card" hidden>
+      <h2>Spreadsheet ready</h2>
+      <dl id="summary" class="summary"></dl>
+      <div class="actions">
+        <button id="download" class="primary">Download spreadsheet</button>
+        <button id="again">Process other documents</button>
+      </div>
+    </section>
+  </main>
+</body>
+</html>

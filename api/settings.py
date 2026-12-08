@@ -35,6 +35,7 @@ class ApiSettings:
     workers: int = 2                     # extraction jobs running at once; 0 = run inside the request
     cors_origins: tuple[str, ...] = ()
     docs_enabled: bool = True
+    ui_enabled: bool = True              # the test page at /ui
 
     @classmethod
     def from_env(cls, env_file: Path | None = None) -> "ApiSettings":
@@ -49,6 +50,7 @@ class ApiSettings:
             workers=_int("API_WORKERS", 2),
             cors_origins=_list("API_CORS_ORIGINS"),
             docs_enabled=_bool("API_DOCS_ENABLED", True),
+            ui_enabled=_bool("API_UI_ENABLED", True),
         )
 
     @property

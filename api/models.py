@@ -86,10 +86,16 @@ class ExtractionRequest(BaseModel):
         return self
 
 
-class Progress(BaseModel):
+class Progress(_Out):
+    percent: int = Field(0, ge=0, le=100, description="Overall progress of the job.")
+    message: str = Field("", description="What is happening now, in plain language.")
     documents_total: int
     documents_completed: int
     current_document: str | None
+    pages_total: int = 0
+    pages_completed: int = 0
+    current_page: int | None = None
+    current_document_pages: int | None = Field(None, description="Pages being read in the current document.")
 
 
 class JobError(BaseModel):

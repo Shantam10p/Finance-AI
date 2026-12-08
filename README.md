@@ -216,9 +216,9 @@ All are commercially compatible. Have legal review the bundled notices before di
 python -m pytest -q
 ```
 
-There are 147 tests: 37 for Phase 1, 46 for the Gemini pipeline (`test_extraction.py`), 35
+There are 149 tests: 37 for Phase 1, 46 for the Gemini pipeline (`test_extraction.py`), 35
 for fiscal years, units and multi-document cases (`test_case.py`), 13 for the spreadsheet
-(`test_spreadsheet.py`), 13 for the REST API (`test_api.py`) and 3 for the benchmark scorer
+(`test_spreadsheet.py`), 15 for the REST API and test page (`test_api.py`) and 3 for the benchmark scorer
 (`test_benchmark.py`). Synthetic fixtures are generated on the
 fly, and the benchmark samples in `samples/` are processed by the full pipeline and
 cross-checked with pypdf. Phase 2 tests use a fake Gemini client, so nothing is sent to an
@@ -654,12 +654,21 @@ A FastAPI service over the three phases, for client applications.
 
 ```bash
 # .env: API_KEYS=<one or more keys, comma-separated> (and GEMINI_API_KEY for the extraction)
-python run_api.py                         # http://127.0.0.1:8000
+python run_api.py                         # http://127.0.0.1:8100 (stops with a message if the port is taken)
 python run_api.py --host 0.0.0.0 --port 8080
 ```
 
 Interactive documentation: `/docs` (Swagger UI) and `/redoc`; the OpenAPI document is at
 `/openapi.json`, from which client SDKs can be generated.
+
+**Local testing:** with no `API_KEYS` set, `python run_api.py` runs without authentication on
+this machine only (127.0.0.1); on any other host keys are required.
+
+**Test page:** open `http://127.0.0.1:8100/` (it redirects to `/ui/`), drop in the PDFs and press
+*Process documents* (the page asks for an API key only when the server requires one). A progress bar shows each step as it happens (upload,
+"Reading page 4 of 11 · provisional.pdf", combining the years, filling the spreadsheet), then
+a summary and the spreadsheet download. It is a static page in `frontend/` with no build step;
+turn it off with `API_UI_ENABLED=false`.
 
 ## Flow
 
@@ -668,17 +677,17 @@ KEY="X-API-Key: <key>"
 
 # 1. Ingest: upload all of a customer's PDFs in one request (Phase 1, answered when done)
 curl -H "$KEY" -F files=@audited_2081_82.pdf -F files=@provisional_2082_83.pdf \
-     http://127.0.0.1:8000/v1/ingestions                     # -> 201 {"ingestion_id": "ing_...", "documents": [...]}
+     http://127.0.0.1:8100/v1/ingestions                     # -> 201 {"ingestion_id": "ing_...", "documents": [...]}
 
 # 2. Extract: one job extracts every document, merges them into one case and fills the template
 curl -H "$KEY" -H "Content-Type: application/json" -d '{"ingestion_id": "ing_..."}' \
-     http://127.0.0.1:8000/v1/extractions                    # -> 202 {"extraction_id": "ext_...", "status": "queued"}
+     http://127.0.0.1:8100/v1/extractions                    # -> 202 {"extraction_id": "ext_...", "status": "queued"}
 
 # 3. Poll until status is "succeeded" or "failed" (Retry-After suggests the interval)
-curl -H "$KEY" http://127.0.0.1:8000/v1/extractions/ext_...
+curl -H "$KEY" http://127.0.0.1:8100/v1/extractions/ext_...
 
 # 4. Download the filled spreadsheet
-curl -H "$KEY" -o spread.xlsx http://127.0.0.1:8000/v1/extractions/ext_.../spreadsheet
+curl -H "$KEY" -o spread.xlsx http://127.0.0.1:8100/v1/extractions/ext_.../spreadsheet
 ```
 
 Steps 1 and 2 can be one call: add `-F extract=true` to the upload.
@@ -690,7 +699,7 @@ Steps 1 and 2 can be one call: add `-F extract=true` to the upload.
 | `POST /v1/ingestions` | Upload one or more PDFs (multipart field `files`). Each is checked (PDF signature, size, readable, not encrypted) and ingested. All or nothing: if any file is rejected, the answer is 422 listing each file's reason. The same file uploaded again is the same document (`duplicate: true`), not reprocessed. Optional form fields: `extract=true` starts the extraction, `dry_run=true` plans it without calling the model. |
 | `GET /v1/ingestions/{id}` | The ingestion, its documents and its extraction job. |
 | `POST /v1/extractions` | Start a job (202) for `{"ingestion_id": ...}` or `{"document_ids": [...]}`. Options: `force` (ignore cached pages, costs money), `dry_run` (no model calls), `pages` (one document only). |
-| `GET /v1/extractions/{id}` | Status (`queued`, `running`, `succeeded`, `failed`), stage, per-document progress, the result summary (fiscal years and their source documents, conflicts, warnings, spreadsheet checks, estimated cost) or the error. |
+| `GET /v1/extractions/{id}` | Status (`queued`, `running`, `succeeded`, `failed`), stage, progress (`percent`, a plain-language `message` such as "Reading page 4 of 11 (document 2 of 2)", page and document counts), the result summary (fiscal years and their source documents, conflicts, warnings, spreadsheet checks, estimated cost) or the error. |
 | `GET /v1/extractions` | Jobs, newest first; filter with `status`; paged with `limit` and `offset`. |
 | `GET /v1/extractions/{id}/spreadsheet` | The filled `.xlsx` (template + Sources + Review sheets). 409 until the job has succeeded. |
 | `GET /v1/extractions/{id}/report` | The Review sheet as JSON: checks of template totals against printed totals, lines not placed, conflicts between documents, notes. |

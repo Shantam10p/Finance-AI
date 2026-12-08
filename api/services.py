@@ -175,10 +175,12 @@ class ExtractionJobs:
     # ------------------------------------------------------------------ submit
     def submit(self, document_ids: list[str], *, pages: list[int] | None = None, force: bool = False,
                dry_run: bool = False, ingestion_id: str | None = None) -> dict:
+        pages_total = 0
         for document_id in document_ids:
             manifest = self.store.manifest(document_id)
             if manifest.get("status") not in ("completed", "completed_with_errors"):
                 raise ApiError(409, "document_not_ready", f"Document {document_id} did not finish ingestion.")
+            pages_total += len(pages) if pages else (manifest.get("total_pages") or 0)
         job = {
             "extraction_id": new_id("ext"),
             "status": QUEUED,
@@ -186,7 +188,9 @@ class ExtractionJobs:
             "created_at": now(), "started_at": None, "finished_at": None,
             "request": {"document_ids": document_ids, "ingestion_id": ingestion_id, "pages": pages,
                         "force": force, "dry_run": dry_run},
-            "progress": {"documents_total": len(document_ids), "documents_completed": 0, "current_document": None},
+            "progress": {"documents_total": len(document_ids), "documents_completed": 0, "current_document": None,
+                         "pages_total": pages_total, "pages_completed": 0, "current_page": None,
+                         "percent": 0, "message": "Waiting to start"},
             "documents": [],
             "result": None,
             "error": None,
@@ -209,6 +213,28 @@ class ExtractionJobs:
             job.update(changes)
             self.store.save_extraction(job)
 
+    def _progress(self, job: dict, stage: str | None = None, **changes) -> None:
+        """Update the progress fields, the overall percent and the plain-language message."""
+        with self._lock:
+            if stage:
+                job["stage"] = stage
+            pr = job["progress"]
+            pr.update(changes)
+            dry_run = job["request"]["dry_run"]
+            share = 100 if dry_run else 90                  # reading pages is most of the work
+            read = share * pr["pages_completed"] / pr["pages_total"] if pr["pages_total"] else 0
+            if job["stage"] == "extracting":
+                pr["percent"] = int(read)
+                if pr["current_page"]:
+                    doc_no = min(pr["documents_completed"] + 1, pr["documents_total"])
+                    pr["message"] = (f"{'Planning' if dry_run else 'Reading'} page {pr['current_page']} of "
+                                     f"{pr['current_document_pages']} (document {doc_no} of {pr['documents_total']})")
+            elif job["stage"] == "building_case":
+                pr.update(percent=92, message="Combining the documents by fiscal year")
+            elif job["stage"] == "filling_spreadsheet":
+                pr.update(percent=96, message="Filling the spreadsheet and checking its totals")
+            self.store.save_extraction(job)
+
     def _run(self, job: dict) -> None:
         ext_id = job["extraction_id"]
         req = job["request"]
@@ -218,34 +244,39 @@ class ExtractionJobs:
             client = self.gemini_client() if self.gemini_client else None
             documents = []
             for document_id in req["document_ids"]:
-                with self._lock:
-                    job["progress"]["current_document"] = document_id
-                self._save(job)
+                self._progress(job, "extracting", current_document=document_id,
+                               message="Preparing the pages (orientation and routing)")
+                base = job["progress"]["pages_completed"]
+
+                def on_page(event: dict, base=base) -> None:
+                    self._progress(job, pages_completed=base + event["done"], current_page=event["page"],
+                                   current_document_pages=event["total"])
+
                 doc_dir = self.store.document_dir(document_id)
                 with self.store.lock(document_id):     # two jobs never write the same page cache at once
                     doc = run_extraction(doc_dir, settings, self.extraction_config, client=client,
                                          dry_run=req["dry_run"], pages=set(req["pages"]) if req["pages"] else None,
-                                         force=req["force"])
+                                         force=req["force"], progress=on_page)
                 documents.append((doc_dir, doc))
                 with self._lock:
                     job["documents"].append(_document_result(doc))
-                    job["progress"]["documents_completed"] += 1
-                self._save(job)
-            with self._lock:
-                job["progress"]["current_document"] = None
+                self._progress(job, documents_completed=job["progress"]["documents_completed"] + 1)
+            self._progress(job, current_document=None, current_page=None)
 
             if req["dry_run"]:
+                job["progress"].update(percent=100, message="Done: pages planned, nothing sent to the model")
                 self._save(job, status=SUCCEEDED, stage=None, finished_at=now(),
                            result={"dry_run": True, "estimated_cost_usd": 0.0})
                 return
             if all(doc.get("status") == "failed" for _, doc in documents):
                 raise _JobError("extraction_failed", "No page of any document could be extracted.")
 
-            self._save(job, stage="building_case")
+            self._progress(job, "building_case")
             ext_dir = self.store.extraction_dir(ext_id)
             case = build_case(documents, ext_id, ext_dir)
-            self._save(job, stage="filling_spreadsheet")
+            self._progress(job, "filling_spreadsheet")
             report = fill_spreadsheet(case, ext_dir / SPREADSHEET_FILE)
+            job["progress"].update(percent=100, message="Done: the spreadsheet is ready")
             self._save(job, status=SUCCEEDED, stage=None, finished_at=now(), result=_result(case, report, job))
             logger.info("Extraction %s succeeded (%d cells written)", ext_id, report["cells_written"])
         except _JobError as exc:
@@ -267,6 +298,7 @@ class ExtractionJobs:
 
     def _fail(self, job: dict, code: str, message: str) -> None:
         logger.warning("Extraction %s failed: %s", job["extraction_id"], code)
+        job["progress"]["message"] = f"Failed: {message}"
         self._save(job, status=FAILED, finished_at=now(), error={"code": code, "message": message})
 
 

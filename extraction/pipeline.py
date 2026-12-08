@@ -15,6 +15,7 @@ import time
 from collections import Counter
 from datetime import datetime, timezone
 from pathlib import Path
+from typing import Callable
 
 from PIL import Image
 
@@ -69,11 +70,14 @@ def run_extraction(
     dry_run: bool = False,
     pages: set[int] | None = None,
     force: bool = False,
+    progress: Callable[[dict], None] | None = None,
 ) -> dict:
     """Run Phase 2 for one Phase 1 output folder and return extracted_document.json's content.
 
     ``dry_run`` performs orientation and routing only: nothing leaves the machine.
     ``client`` injects a Gemini client (used by tests). ``force`` ignores cached results.
+    ``progress`` is called before each page with {"page", "done", "total"} and once at the
+    end with page None (used by the API to report progress).
     """
     doc_dir = Path(doc_dir)
     settings = settings or GeminiSettings.from_env()
@@ -93,6 +97,7 @@ def run_extraction(
     fingerprint = {"model": settings.model, "prompt": prompt_fingerprint(), "schema": schema_fingerprint(),
                    "thinking_level": settings.thinking_level, "media_resolution": settings.media_resolution}
     records, processed = [], set()
+    total = sum(1 for p in manifest["pages"] if not pages or p["page_number"] in pages)
     for page in manifest["pages"]:
         n = page["page_number"]
         page_file = out_dir / f"page_{n:02d}.json"
@@ -101,6 +106,8 @@ def run_extraction(
             if not dry_run and page_file.is_file():
                 records.append(json.loads(page_file.read_text(encoding="utf-8")))
             continue
+        if progress:
+            progress({"page": n, "done": len(processed), "total": total})
         record = _process_page(doc_dir, page, classifier, extractor, settings, config, fingerprint, dry_run, force)
         if not dry_run:  # a dry run must not overwrite (and so invalidate) earlier results
             _write_json(page_file, record)
@@ -108,6 +115,8 @@ def run_extraction(
         records.append(record)
         processed.add(n)
 
+    if progress:
+        progress({"page": None, "done": len(processed), "total": total})
     document = _document_summary(manifest, records, processed, settings, model_info, dry_run)
     _write_json(out_dir / ("plan.json" if dry_run else "extracted_document.json"), document)
     return document

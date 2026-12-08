@@ -220,7 +220,9 @@ def test_upload_with_extract_produces_the_spreadsheet(tmp_path, pdfs):
         assert [(c["fiscal_year"], c["basis"]) for c in sheet["columns"]] == [("2081/82", "audited"),
                                                                               ("2082/83", "provisional")]
         assert sheet["cells_written"] == 8 and sheet["unmapped_lines"] == 0
-        assert job["progress"] == {"documents_total": 2, "documents_completed": 2, "current_document": None}
+        progress = job["progress"]
+        assert (progress["percent"], progress["message"]) == (100, "Done: the spreadsheet is ready")
+        assert (progress["documents_completed"], progress["pages_completed"], progress["pages_total"]) == (2, 4, 4)
         assert set(job["links"]) == {"self", "spreadsheet", "report", "cells"}
 
         xlsx = client.get(f"/v1/extractions/{ext}/spreadsheet", headers=AUTH)
@@ -325,3 +327,30 @@ def test_openapi_documents_every_endpoint(tmp_path):
                 "/v1/extractions/{extraction_id}/report", "/v1/extractions/{extraction_id}/cells",
                 "/v1/documents", "/v1/documents/{document_id}", "/healthz", "/readyz"} <= paths
         assert "APIKeyHeader" in spec["components"]["securitySchemes"]
+
+
+def test_test_page_is_served_with_a_strict_policy(tmp_path):
+    with make_client(tmp_path) as client:
+        assert client.get("/", follow_redirects=False).headers["location"] == "/ui/"
+        page = client.get("/ui/")
+        assert page.status_code == 200 and "Upload financial statements" in page.text
+        assert "script-src 'self'" in page.headers["Content-Security-Policy"]
+        assert client.get("/ui/app.js").status_code == 200
+    with make_client(tmp_path / "off", ui_enabled=False) as client:
+        assert client.get("/ui/").status_code == 404
+
+
+def test_progress_is_reported_page_by_page(tmp_path, pdfs):
+    seen = []
+    with make_client(tmp_path) as client:
+        jobs = client.app.state.jobs
+        save = jobs.store.save_extraction
+        jobs.store.save_extraction = lambda job: (seen.append(dict(job["progress"])), save(job))
+        job = upload(client, pdfs, extract=True).json()["extraction"]
+        assert job["status"] == "succeeded"
+    messages = [s["message"] for s in seen]
+    assert "Reading page 1 of 2 (document 1 of 2)" in messages
+    assert "Reading page 2 of 2 (document 2 of 2)" in messages
+    assert "Combining the documents by fiscal year" in messages
+    percents = [s["percent"] for s in seen]
+    assert percents == sorted(percents) and percents[-1] == 100           # only ever moves forward

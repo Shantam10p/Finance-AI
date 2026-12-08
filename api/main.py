@@ -19,6 +19,8 @@ from typing import Callable
 
 from fastapi import Depends, FastAPI, Request
 from fastapi.middleware.cors import CORSMiddleware
+from fastapi.responses import RedirectResponse
+from fastapi.staticfiles import StaticFiles
 
 from extraction import ExtractionConfig, GeminiSettings
 
@@ -27,12 +29,16 @@ from .errors import problem
 from .routers import documents, extractions, health, ingestions
 from .security import require_api_key
 from .services import ExtractionJobs
-from .settings import ApiSettings
+from .settings import PROJECT_ROOT, ApiSettings
 from .store import Store
 
 logger = logging.getLogger("api")
 _REQUEST_ID = re.compile(r"^[A-Za-z0-9._-]{1,64}$")
 _MULTIPART_OVERHEAD = 1024 * 1024
+FRONTEND_DIR = PROJECT_ROOT / "frontend"
+# The page loads only its own files and talks only to this server.
+_UI_CSP = ("default-src 'self'; script-src 'self'; style-src 'self'; img-src 'self' data:; "
+           "connect-src 'self'; object-src 'none'; base-uri 'none'; form-action 'none'; frame-ancestors 'none'")
 
 DESCRIPTION = """
 Turns a customer's financial statements (PDF) into the bank's credit-spreading spreadsheet.
@@ -93,6 +99,9 @@ def create_app(settings: ApiSettings | None = None, *,
         response.headers["X-Content-Type-Options"] = "nosniff"
         if request.url.path.startswith("/v1/"):
             response.headers["Cache-Control"] = "no-store"          # customer data: never cached
+        elif request.url.path.startswith("/ui"):
+            response.headers["Content-Security-Policy"] = _UI_CSP
+            response.headers["X-Frame-Options"] = "DENY"
         return response
 
     if settings.cors_origins:
@@ -105,4 +114,12 @@ def create_app(settings: ApiSettings | None = None, *,
     secured = [Depends(require_api_key)]
     for module in (ingestions, extractions, documents):
         app.include_router(module.router, dependencies=secured)
+
+    if settings.ui_enabled:
+        # Static page only; it calls the API with the key the user types in.
+        app.mount("/ui", StaticFiles(directory=FRONTEND_DIR, html=True), name="ui")
+
+        @app.get("/", include_in_schema=False)
+        def root():
+            return RedirectResponse("/ui/")
     return app
