@@ -22,7 +22,7 @@ from PIL import Image
 from .config import ExtractionConfig, GeminiSettings
 from .gemini import GeminiCallError, GeminiExtractor, Usage
 from .orientation import OrientationClassifier, correct_orientation
-from .periods import currency_code, fiscal_year, normalise_company, unit_multiplier
+from .periods import currency_code, fiscal_year, header_basis, normalise_company, unit_multiplier
 from .prompt import PROMPT_VERSION, build_prompt, prompt_fingerprint
 from .routing import IMAGE_TEXT, SKIP, TEXT, Route, ink_fraction, route_page
 from .schema import SCHEMA_VERSION, schema_fingerprint
@@ -289,6 +289,7 @@ def _document_summary(manifest: dict, records: list[dict], processed: set[int], 
                         "row_type": row.get("row_type"), "column_index": c["column_index"],
                         "column_header": col.get("header"), "period": col.get("period"),
                         "fiscal_year": year, "fiscal_year_from": year_from,
+                        "statement_basis": col.get("basis") or profile["statement_basis"],
                         "raw_text": c["raw_text"], "status": c["status"],
                         "value": value, "unit_multiplier": mult,
                         # Amount in currency units (e.g. rupees): printed value x stated unit.
@@ -373,8 +374,44 @@ def _table_unit(table: dict, page: dict) -> tuple[int | None, str | None]:
     return mult, currency
 
 
+def _page_basis(page: dict) -> str:
+    return "audited" if page.get("statement_type") == "auditor_report" else (page.get("statement_basis") or "unknown")
+
+
+def _column_fiscal_year(col: dict) -> str | None:
+    return fiscal_year(col.get("period")) or fiscal_year(col.get("header"))
+
+
+def _header_bases(table: dict) -> dict[int, tuple[str, str]]:
+    """Basis printed in the column headers of a main statement: column_index -> (basis, source).
+
+    A column without a basis word that is a later year than a column headed "Projected" is
+    projected as well: one "Projected" label often spans several year columns."""
+    if table.get("statement_type") not in PRIMARY_STATEMENTS:
+        return {}
+    out: dict[int, tuple[str, str]] = {}
+    projected_years = []
+    for col in table["columns"]:
+        basis = header_basis(col.get("header")) or header_basis(col.get("period"))
+        if basis:
+            out[col["column_index"]] = (basis, "column_header")
+            if basis == "projected" and _column_fiscal_year(col):
+                projected_years.append(_column_fiscal_year(col))
+    if projected_years:
+        first = min(projected_years)
+        for col in table["columns"]:
+            fy = _column_fiscal_year(col)
+            if col["column_index"] not in out and fy and fy > first:
+                out[col["column_index"]] = ("projected", "after_projected_column")
+    return out
+
+
 def document_profile(records: list[dict]) -> dict:
-    """Document-level facts derived deterministically from the page extractions."""
+    """Document-level facts derived deterministically from the page extractions.
+
+    Statement basis is decided per fiscal year, because one page can mix bases (a provisional
+    year beside projected years). For each year of the main statements: the basis printed in
+    its column header, else the page's basis, else the document's (the most common page basis)."""
     warnings: list[str] = []
     names: Counter = Counter()
     bases: dict[str, list[int]] = {}
@@ -382,15 +419,14 @@ def document_profile(records: list[dict]) -> dict:
     currencies: Counter = Counter()
     multipliers: Counter = Counter()
     years: list[str] = []
+    year_votes: dict[str, Counter] = {}
     for r in records:
         data, n = r["data"], r["page_number"]
         if data.get("company_name"):
             names[data["company_name"]] += 1
-        basis = data.get("statement_basis") or "unknown"
-        if data.get("statement_type") == "auditor_report":
-            basis = "audited"
-        if basis != "unknown":
-            bases.setdefault(basis, []).append(n)
+        page_basis = _page_basis(data)
+        if page_basis != "unknown":
+            bases.setdefault(page_basis, []).append(n)
         if data.get("consolidated") is not None:
             consolidated.add(data["consolidated"])
         for table in data["tables"]:
@@ -400,10 +436,15 @@ def document_profile(records: list[dict]) -> dict:
             if mult:
                 multipliers[mult] += 1
             if table.get("statement_type") in PRIMARY_STATEMENTS:
+                from_headers = _header_bases(table)
                 for col in table["columns"]:
-                    fy = fiscal_year(col.get("period")) or fiscal_year(col.get("header"))
+                    fy = _column_fiscal_year(col)
                     if fy:
                         years.append(fy)
+                        votes = year_votes.setdefault(fy, Counter())
+                        basis = from_headers.get(col["column_index"], (page_basis, "page"))[0]
+                        if basis != "unknown":
+                            votes[basis] += 1
 
     if not bases:
         basis = "unknown"
@@ -411,6 +452,17 @@ def document_profile(records: list[dict]) -> dict:
         basis = max(bases, key=lambda b: len(bases[b]))
         if len(bases) > 1:
             warnings.append(f"mixed statement basis on pages: {bases}")
+    year_basis = {}
+    for fy in sorted(set(years)):
+        votes = year_votes.get(fy) or Counter()
+        if len(votes) > 1:
+            warnings.append(f"FY {fy}: columns give different bases {dict(votes)}")
+        year_basis[fy] = votes.most_common(1)[0][0] if votes else basis
+    # The current year is the latest one actually reported; projected years come after it.
+    reported = [fy for fy, b in year_basis.items() if b != "projected"]
+    current = max(reported) if reported else (max(year_basis) if year_basis else None)
+    if current and year_basis.get(current, "unknown") != "unknown":
+        basis = year_basis[current]
     if len(currencies) > 1:
         warnings.append(f"several currencies stated: {dict(currencies)}")
     if len(multipliers) > 1:
@@ -425,14 +477,15 @@ def document_profile(records: list[dict]) -> dict:
     return {
         "company_name": company,
         "company_key": normalise_company(company) if company else None,
-        "statement_basis": basis,
+        "statement_basis": basis,          # of the current fiscal year
         "basis_pages": bases,
+        "year_basis": year_basis,          # fiscal year -> basis, e.g. {"2083/84": "projected"}
         "consolidated": consolidated.pop() if len(consolidated) == 1 else None,
         "currency": currencies.most_common(1)[0][0] if currencies else None,
         "unit_multiplier": multipliers.most_common(1)[0][0] if multipliers else 1,
         "unit_assumed": unit_assumed,
         "fiscal_years": fiscal_years,
-        "current_fiscal_year": fiscal_years[-1] if fiscal_years else None,
+        "current_fiscal_year": current,
         "warnings": warnings,
     }
 
@@ -444,8 +497,18 @@ def _normalise_table(table: dict, page: dict, profile: dict) -> dict:
                                                                           "supporting_schedule"):
         m = _NOTE_IN_TITLE.match(table["title"])
         note = m.group(1) if m else None
-    columns = [{**c, "fiscal_year": fiscal_year(c.get("period")) or fiscal_year(c.get("header"))}
-               for c in table["columns"]]
+    from_headers = _header_bases(table)
+    page_basis = _page_basis(page)
+    columns = []
+    for c in table["columns"]:
+        fy = _column_fiscal_year(c)
+        if c["column_index"] in from_headers:
+            basis, source = from_headers[c["column_index"]]
+        elif page_basis != "unknown":
+            basis, source = page_basis, "page"
+        else:
+            basis, source = profile["year_basis"].get(fy, profile["statement_basis"]), "document"
+        columns.append({**c, "fiscal_year": fy, "basis": basis, "basis_from": source})
     return {**table, "note_number": note, "columns": columns,
             "currency_code": currency or profile["currency"],
             "unit_multiplier": mult or profile["unit_multiplier"]}

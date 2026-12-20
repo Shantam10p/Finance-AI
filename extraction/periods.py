@@ -6,7 +6,7 @@ so "FY 2081/82" ends on 31/32 Ashadh 2082. The model transcribes periods exactly
 one canonical fiscal year label, "2081/82", without any model involvement.
 
 Rules:
-- An explicit fiscal year ("F.Y. 2082-83", "2081/82", "2081/2082") wins.
+- An explicit fiscal year ("F.Y. 2082-83", "2081/82", "2081/2082", "082-083") wins.
 - A Bikram Sambat date maps to the fiscal year it closes or falls in. "1 Shrawan Y" is an
   opening balance date: it equals the closing position of FY (Y-1)/Y and is mapped there.
 - Numeric BS dates (month 1 = Baisakh, 3 = Ashadh) are read day-first or month-first;
@@ -43,6 +43,9 @@ _AD_MONTHS = {name: i for i, names in enumerate(
      ("oct", "october"), ("nov", "november"), ("dec", "december")], start=1) for name in names}
 
 _FY = re.compile(r"(?<!\d)(2\d{3})\s*[/\-–]\s*(\d{2}|2\d{3})(?![\d/\-]|\.\d)")
+# "082-083" / "082/83": BS years written without the leading "2" (a leading zero marks them as
+# BS 20xx). Two-digit forms such as "21/22" are not read: they are also used for AD years.
+_FY_SHORT = re.compile(r"(?<![\d/.\-])0([6-9]\d)\s*[/\-–]\s*0?(\d{2})(?![\d/\-]|\.\d)")
 _WORD_DATE = re.compile(r"(?i)(?<!\d)(\d{1,2})(?:st|nd|rd|th)?[\s.,\-]+([A-Za-z]+)[\s.,\-]+(\d{4})(?!\d)")
 _WORD_DATE_US = re.compile(r"(?i)([A-Za-z]+)[\s.]+(\d{1,2})(?:st|nd|rd|th)?,?\s+(\d{4})(?!\d)")
 _NUM_DATE_YLAST = re.compile(r"(?<!\d)(\d{1,2})[/.\-](\d{1,2})[/.\-](\d{4})(?!\d)")
@@ -81,6 +84,10 @@ def parse_period(text: str | None) -> Period | None:
         start, end = int(m.group(1)), m.group(2)
         end_full = int(end) if len(end) == 4 else (start // 100) * 100 + int(end)
         if end_full == start + 1 or (len(end) == 2 and int(end) == (start + 1) % 100):
+            return Period(_label(start), "fiscal_year")
+    for m in _FY_SHORT.finditer(s):
+        start, end = 2000 + int(m.group(1)), int(m.group(2))
+        if end == (start + 1) % 100:
             return Period(_label(start), "fiscal_year")
 
     bs = _bs_from_words(s) or _bs_from_numbers(s)
@@ -169,6 +176,26 @@ def currency_code(text: str | None) -> str | None:
         if pattern.search(text):
             return code
     return None
+
+
+# --------------------------------------------------------------------------- statement basis in headers
+
+_BASIS_WORDS = (
+    (re.compile(r"(?i)\bun-?\s?audited\b"), "unaudited"),
+    (re.compile(r"(?i)(?<!un)(?<!un-)(?<!un )\baudited\b"), "audited"),
+    (re.compile(r"(?i)\bprovisional\b"), "provisional"),
+    (re.compile(r"(?i)\bprojected\b|\bprojections?\b|\bforecasts?\b|\bforecasted\b|\bbudget(ed)?\b|\bestimated\b"),
+     "projected"),
+)
+
+
+def header_basis(text: str | None) -> str | None:
+    """Statement basis printed in a column header ("083-084 | Projected"), or None.
+    None as well when the header names more than one basis ("Provisional/Projected")."""
+    if not text:
+        return None
+    found = {basis for pattern, basis in _BASIS_WORDS if pattern.search(text)}
+    return found.pop() if len(found) == 1 else None
 
 
 def normalise_company(name: str | None) -> str:

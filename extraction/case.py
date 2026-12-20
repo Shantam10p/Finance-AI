@@ -5,7 +5,8 @@ decides, per fiscal year, which document supplies the figures, and records where
 that cover the same year disagree. Nothing here calls a model.
 
 Source precedence for a fiscal year, best first:
-  1. statement basis: audited > provisional = unaudited > projected > unknown
+  1. statement basis of that year in the document (one document can hold a provisional year
+     and projected years): audited > provisional = unaudited > projected > unknown
   2. the document's own current year over a comparative column of another document
   3. the newer document (its current fiscal year is later), e.g. a restated comparative
   4. the order the documents were given
@@ -88,6 +89,7 @@ def build_case(documents: list[tuple[Path, dict]], case_id: str | None, output_r
             "unit_multiplier": profile.get("unit_multiplier"),
             "unit_assumed": profile.get("unit_assumed"),
             "fiscal_years": profile.get("fiscal_years", []),
+            "year_basis": profile.get("year_basis") or {},
             "current_fiscal_year": profile.get("current_fiscal_year"),
             "estimated_cost_usd": ((doc.get("totals") or {}).get("this_run") or {}).get("estimated_cost_usd"),
             "warnings": profile.get("warnings", []),
@@ -152,9 +154,12 @@ def _assign_periods(entries: list[dict]) -> list[dict]:
         for e in entries:
             if fy not in e["fiscal_years"]:
                 continue
-            role = "current" if fy == e["current_fiscal_year"] else "comparative"
-            candidates.append({"document_id": e["document_id"], "statement_basis": e["statement_basis"], "role": role,
-                               "_key": (-BASIS_RANK.get(e["statement_basis"], 0), role != "current",
+            # A document can mix bases by year (provisional beside projected columns).
+            basis = e["year_basis"].get(fy, e["statement_basis"])
+            role = ("current" if fy == e["current_fiscal_year"]
+                    else "projection" if basis == "projected" else "comparative")
+            candidates.append({"document_id": e["document_id"], "statement_basis": basis, "role": role,
+                               "_key": (-BASIS_RANK.get(basis, 0), role != "current",
                                         _neg_year(e["current_fiscal_year"]), e["order"])})
         candidates.sort(key=lambda c: c["_key"])
         for c in candidates:
