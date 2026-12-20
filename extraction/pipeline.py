@@ -71,6 +71,7 @@ def run_extraction(
     pages: set[int] | None = None,
     force: bool = False,
     progress: Callable[[dict], None] | None = None,
+    unit_override: int | None = None,
 ) -> dict:
     """Run Phase 2 for one Phase 1 output folder and return extracted_document.json's content.
 
@@ -78,6 +79,8 @@ def run_extraction(
     ``client`` injects a Gemini client (used by tests). ``force`` ignores cached results.
     ``progress`` is called before each page with {"page", "done", "total"} and once at the
     end with page None (used by the API to report progress).
+    ``unit_override`` is the document's unit as a multiplier (e.g. 100000 for lakhs), given by a
+    person for a document that prints none; a printed unit still wins.
     """
     doc_dir = Path(doc_dir)
     settings = settings or GeminiSettings.from_env()
@@ -117,7 +120,7 @@ def run_extraction(
 
     if progress:
         progress({"page": None, "done": len(processed), "total": total})
-    document = _document_summary(manifest, records, processed, settings, model_info, dry_run)
+    document = _document_summary(manifest, records, processed, settings, model_info, dry_run, unit_override)
     _write_json(out_dir / ("plan.json" if dry_run else "extracted_document.json"), document)
     return document
 
@@ -254,7 +257,7 @@ def _call(extractor: GeminiExtractor, route: Route, text: str, image: bytes, mim
 
 
 def _document_summary(manifest: dict, records: list[dict], processed: set[int], settings: GeminiSettings,
-                      model_info: dict | None, dry_run: bool) -> dict:
+                      model_info: dict | None, dry_run: bool, unit_override: int | None = None) -> dict:
     tables, notes, issues, companies, periods, cells = [], [], [], {}, {}, []
     totals = Usage()
     for r in records:
@@ -266,7 +269,7 @@ def _document_summary(manifest: dict, records: list[dict], processed: set[int], 
             totals.output_tokens += u["output_tokens"]
             totals.thinking_tokens += u["thinking_tokens"]
     completed = [r for r in records if r.get("data")]
-    profile = document_profile(completed)
+    profile = document_profile(completed, unit_override)
 
     for r in completed:
         data = r["data"]
@@ -406,12 +409,15 @@ def _header_bases(table: dict) -> dict[int, tuple[str, str]]:
     return out
 
 
-def document_profile(records: list[dict]) -> dict:
+def document_profile(records: list[dict], unit_override: int | None = None) -> dict:
     """Document-level facts derived deterministically from the page extractions.
 
     Statement basis is decided per fiscal year, because one page can mix bases (a provisional
     year beside projected years). For each year of the main statements: the basis printed in
-    its column header, else the page's basis, else the document's (the most common page basis)."""
+    its column header, else the page's basis, else the document's (the most common page basis).
+
+    Unit: as printed. ``unit_override`` (given by a person at upload) is used only when the
+    document prints no unit; a printed unit wins and a disagreement is reported."""
     warnings: list[str] = []
     names: Counter = Counter()
     bases: dict[str, list[int]] = {}
@@ -467,9 +473,18 @@ def document_profile(records: list[dict]) -> dict:
         warnings.append(f"several currencies stated: {dict(currencies)}")
     if len(multipliers) > 1:
         warnings.append(f"several units stated: {dict(multipliers)}")
-    unit_assumed = not multipliers
-    if unit_assumed:
-        warnings.append("no unit stated anywhere; amounts assumed to be in currency units (x1)")
+    if multipliers:
+        unit, unit_source = multipliers.most_common(1)[0][0], "printed"
+        if unit_override and unit_override not in multipliers:
+            warnings.append(f"the unit given at upload (x{unit_override:,}) differs from the printed unit "
+                            f"(x{unit:,}); the printed unit is used")
+    elif unit_override:
+        unit, unit_source = unit_override, "given_at_upload"
+    else:
+        unit, unit_source = 1, "assumed"
+        warnings.append("no unit stated anywhere and none given at upload; amounts assumed to be in "
+                        "currency units (x1)")
+    unit_assumed = unit_source == "assumed"
     fiscal_years = sorted(set(years))
     company = names.most_common(1)[0][0] if names else None
     if len({normalise_company(n) for n in names}) > 1:
@@ -482,7 +497,8 @@ def document_profile(records: list[dict]) -> dict:
         "year_basis": year_basis,          # fiscal year -> basis, e.g. {"2083/84": "projected"}
         "consolidated": consolidated.pop() if len(consolidated) == 1 else None,
         "currency": currencies.most_common(1)[0][0] if currencies else None,
-        "unit_multiplier": multipliers.most_common(1)[0][0] if multipliers else 1,
+        "unit_multiplier": unit,
+        "unit_source": unit_source,        # printed | given_at_upload | assumed
         "unit_assumed": unit_assumed,
         "fiscal_years": fiscal_years,
         "current_fiscal_year": current,

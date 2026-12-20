@@ -5,7 +5,9 @@
 # Matching: every line item of the selected document's balance sheet and profit and loss
 # statement is matched against the rules below, in order; the first match wins. "match" holds
 # regular expressions tested against the whole label, lower-cased, with "&" read as "and" and
-# punctuation removed (so "Trade & Other Payables" is "trade and other payables").
+# punctuation removed (so "Trade & Other Payables" is "trade and other payables"). Before that,
+# list markers ("a)", "(ii)", "1.", "3.2"), a leading "Less:" / "Add:" and a trailing "(net)" are
+# removed: "a) Deferred tax assets (net)" is matched as "deferred tax assets".
 #
 #   target     "Sheet | Row label" in the template (add "@ row" if a label appears twice), or
 #              "Sheet | slot: Row label" for the unlabelled "other" rows summed into that row.
@@ -17,9 +19,14 @@
 #              property, plant and equipment note (see [fixed_assets]).
 #   signed     true: keep a profit-and-loss figure's printed sign. Otherwise income and expense
 #              lines are entered as positive amounts, because the template subtracts costs.
+#   section    "current" or "non_current": the rule applies only to balance-sheet lines printed
+#              under a heading of that section (e.g. "CURRENT LIABILITIES").
 #
 # Balance-sheet lines are matched only to rules on their own side: "Assets" targets for lines
 # above the document's total assets / liabilities heading, the other sheet for lines below it.
+# In a "Sources of funds / Application of funds" balance sheet the headings decide, in either
+# order: sources are liabilities and net worth, application is assets, and current liabilities
+# deducted inside the application side are liabilities.
 #
 # Lines that match no rule are listed on the Review sheet; nothing is dropped silently.
 # Choices marked DECIDE follow the analyst's sample workbook and are worth confirming.
@@ -62,14 +69,15 @@ ignore = [
 [[rule]]
 target = "P&L | Gross Sales/Revenue/Income"
 statement = "income"
-match = ["(net |gross )?(sales|revenue|turnover)( revenue)?( from operations?)?( and other operating revenue)?",
+# "form operations": a typo printed in some audited reports ("Revenue form operations").
+match = ["(net |gross )?(sales|revenue|turnover)( revenue)?( (from|form) operations?)?( and other operating revenue)?",
          "revenue from contracts? with customers", "sale of (goods|products|services)", "rendering of services",
          "total incoming resources", "income from operations?"]
 
 [[rule]]
 target = "P&L | Less:Duty/Excise/Commissions"
 statement = "income"
-match = ["(less )?(excise|customs) duty", "sales returns?( and allowances)?", "trade discounts?"]
+match = ["(excise|customs) dut(y|ies)", "sales returns?( and allowances)?", "trade discounts?"]
 
 [[rule]]
 target = "P&L | Cost of Material Consumed/Sales"
@@ -88,7 +96,7 @@ match = ["direct (labou?r|wages)( costs?)?"]
 target = "P&L | Other Direct Costs"
 statement = "income"
 match = ["distribution (costs?|expenses?)", "direct (costs?|expenses?)", "other direct (costs?|expenses?)",
-         "manufacturing (costs?|expenses?)"]
+         "manufacturing (costs?|expenses?|overheads?)", "factory (overheads?|costs?|expenses?)"]
 
 [[rule]]
 target = "P&L | Royalty"
@@ -109,7 +117,7 @@ match = ["(gain|profit|loss)( or loss)? on (the )?(sale|disposal) of (assets?|pr
 [[rule]]
 target = "P&L | Other Operating Income"
 statement = "income"
-match = ["other (operating )?income", "other operating revenue", "miscellaneous income", "incentive income",
+match = ["other (non )?(operating )?income", "other operating revenue", "miscellaneous income", "incentive income",
          "rental income", "commission income"]
 
 [[rule]]
@@ -168,6 +176,13 @@ statement = "income"
 match = ["(provision for )?(staff|employee) bonus( provision| expenses?)?"]
 
 [[rule]]
+# Corporate social responsibility: the bank's CG Electronics workbook enters it next to staff bonus,
+# in the block below operating profit that this row belongs to.
+target = "P&L | Extra-ordinary Expenses"
+statement = "income"
+match = ["(provision for )?(csr|corporate social responsibility)( fund| expenses?| provisions?)?"]
+
+[[rule]]
 target = "P&L | Extra-ordinary Income"
 statement = "income"
 signed = true
@@ -194,15 +209,16 @@ match = ["cash( and (cash equivalents?|bank( balances?)?|at bank))?", "cash (at|
          "bank balances?", "short term (investments?|deposits?)", "fixed deposits?"]
 
 [[rule]]
-# DECIDE: the sample workbook puts advances to suppliers ("other current assets") into trade debtors.
+# DECIDE: an earlier sample workbook put advances to suppliers into trade debtors.
 target = "Assets | Trade Debtors"
 statement = "position"
-match = ["trade( and other)? receivables?", "(sundry |trade )?debtors", "accounts? receivables?",
-         "bills receivables?", "other current assets?", "advances? to suppliers?"]
+match = ["(trade( and other)? )?receivables?", "(sundry |trade )?debtors", "accounts? receivables?",
+         "bills receivables?", "advances? to suppliers?"]
 
 [[rule]]
-# DECIDE: without a note breakdown, the sample workbook enters all inventories as raw materials.
-target = "Assets | Raw materials"
+# Without a note breakdown, inventories are entered as finished goods (as the bank's CG Electronics
+# workbook does; an earlier sample used raw materials). With a note that ties, its lines are used.
+target = "Assets | Finished Goods"
 statement = "position"
 expand = true
 match = ["inventor(y|ies)", "stocks?", "closing stocks?"]
@@ -234,9 +250,11 @@ match = ["current tax assets?", "advance (income )?tax( paid)?", "tds receivable
          "previous year excess tax"]
 
 [[rule]]
+# "Other current assets" here, as the bank's CG Electronics workbook does ("Prepaid and Advances").
 target = "Assets | Advances"
 statement = "position"
-match = ["(loans and )?advances?( and deposits)?( to (staff|employees?))?", "prepayments?"]
+match = ["(loans and )?advances?( and deposits)?( to (staff|employees?))?", "prepayments?", "other current assets?",
+         "deposits?( and| or)? advances?"]
 
 [[rule]]
 target = "Assets | Deposit"
@@ -247,7 +265,8 @@ match = ["(security |refundable )?deposits?( paid)?"]
 target = "Assets | Gross Fixed Assets"
 statement = "position"
 special = "fixed_assets"
-match = ["property plant and equipments?( net)?", "fixed assets?( net)?", "tangible (fixed )?assets?"]
+match = ["property plant and equipments?( net)?", "fixed assets?( net)?", "tangible (fixed )?assets?",
+         "(net )?(non current|fixed) assets? (after|net of|less) (accumulated )?depreciation"]
 
 [[rule]]
 # DECIDE: the sample workbook enters intangible assets (carrying amount) here, inside gross fixed assets.
@@ -258,7 +277,7 @@ match = ["intangible assets?( net)?", "software"]
 [[rule]]
 target = "Assets | slot: Other Non Current Assets"
 statement = "position"
-match = ["(long term )?investments?( property)?", "deferred tax assets?", "biological assets?",
+match = ["(long term )?investments?( property)?", "investments? in .+", "deferred tax assets?", "biological assets?",
          "other non current assets?", "capital work in progress", "long term (deposits?|advances?|receivables?)"]
 
 [[rule]]
@@ -273,6 +292,15 @@ target = "Liabilities & NW Recon | Overdraft and Short Term Debt"
 statement = "position"
 match = ["(bank )?overdrafts?( loans?)?", "short term (loans?|borrowings?)( and (borrowings?|loans?))?",
          "cash credits?( loans?)?", "demand loans?", "trust receipt loans?", "import loans?"]
+
+[[rule]]
+# Plain "Borrowings" printed under current liabilities is short-term debt (CG Electronics: trust
+# receipt and demand loans). Under non-current liabilities the Term Loans rule below applies.
+target = "Liabilities & NW Recon | Overdraft and Short Term Debt"
+statement = "position"
+section = "current"
+expand = true
+match = ["borrowings?", "loans? and borrowings?", "(bank|secured) loans?( from banks?)?", "loans? from banks?"]
 
 [[rule]]
 target = "Liabilities & NW Recon | Current Portion of Long-Term Debt"
@@ -308,7 +336,9 @@ match = ["(customer |security )?deposits?( received)?"]
 # "Deposits" for FY 2082/83; this rule uses this row for every year.
 target = "Liabilities & NW Recon | Payables/Provisions"
 statement = "position"
-match = ["other current liabilit(y|ies)", "other payables?", "interest payables?", "accrued (expenses?|liabilit(y|ies))",
+match = ["other current liabilit(y|ies)", "other financial liabilit(y|ies)", "other payables?", "interest payables?",
+         "other liabilit(y|ies)(( and| or)? provisions?)?",
+         "accrued (expenses?|liabilit(y|ies))",
          "deferred tax liabilit(y|ies)", "advances? (from|received from) customers?", "duties and taxes payables?",
          "statutory (dues|liabilit(y|ies))"]
 
@@ -372,7 +402,19 @@ target = "Liabilities & NW Recon | Retained Earnings"
 statement = "position"
 expand = true
 match = ["retained earnings?", "reserves? and surplus", "accumulated (profits?|loss(es)?)",
+         "reserves?( funds?)? and (accumulated (profits?|loss(es)?)|surplus)",
          "profit and loss (account|balance)"]
+
+# ----------------------------------------------------------------------------- gross and net sales
+
+# A profit and loss statement that prints both gross and net sales as line items: gross is entered
+# in Gross Sales and the net line is not added to it. With no excise or returns line of its own,
+# gross minus net goes to this row, as the bank's analysts enter it. Either way the "Net sales"
+# check compares the printed net figure with the template's net sales.
+[net_of_gross]
+gross = ["gross (sales|revenue|turnover)( (from|form) operations?)?"]
+net = ["net (sales|revenue|turnover)( (from|form) operations?)?"]
+difference_target = "P&L | Less:Duty/Excise/Commissions"
 
 # ----------------------------------------------------------------------------- fixed assets note
 
@@ -426,11 +468,19 @@ cell = "Liabilities & NW Recon | Retained Earnings"
 statement = "position"
 match = ["retained earnings?", "reserves? and surplus"]
 
+# Revenue as printed is often before excise duty (gross), so it is checked against the gross row;
+# a printed "Net sales" line is checked against the template's net sales.
 [[check]]
 name = "Revenue"
+cell = "P&L | Gross Sales/Revenue/Income"
+statement = "income"
+match = ["(gross )?(sales|revenue)( (from|form) operations?)?", "total incoming resources", "revenue from contracts? with customers"]
+
+[[check]]
+name = "Net sales"
 cell = "P&L | Net Sales/Revenue/Income"
 statement = "income"
-match = ["(net )?(sales|revenue)( from operations?)?", "total incoming resources", "revenue from contracts? with customers"]
+match = ["net (sales|revenue)( (from|form) operations?)?"]
 
 [[check]]
 name = "Profit before tax"

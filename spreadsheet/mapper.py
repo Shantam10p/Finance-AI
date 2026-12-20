@@ -23,7 +23,29 @@ _STATEMENTS = {"statement_of_financial_position": "position", "statement_of_prof
 _NOTE_TYPES = ("notes_to_financial_statements", "supporting_schedule")
 _LIABILITY_HEADING = re.compile(r"liabilit|equity|net worth|shareholders|share holders|capital and|reserves")
 _TOTAL_ASSETS = re.compile(r"^total assets?$")
+# "Sources of funds / Application of funds" balance sheets (common in Nepal and India): capital and
+# loans come first, assets second, with current liabilities deducted inside the application side.
+_SOURCES = re.compile(r"^sources? of funds?\b")
+_APPLICATION = re.compile(r"^applications? of funds?\b")
 _CARRYING = re.compile(r"(carrying amount|net (book|carrying) (value|amount)|written down value).*")
+
+# Printed decoration that does not change what a line is: list markers ("a)", "(ii)", "1.", "3.2"),
+# "Less:" / "Add:" (the template applies signs itself) and a trailing "(net)".
+_ITEM = r"(?:[a-z]|[ivx]{1,4}|\d{1,2})"
+_LIST_MARKER = re.compile(rf"^\s*(?:\d{{1,2}}(?:\.\d{{1,2}})+\.?(?=\s)|\(\s*{_ITEM}\s*\)|{_ITEM}\s*[).:])\s*", re.I)
+_SIGN_WORD = re.compile(r"^\s*(?:less|add)\s*(?:[:\-]\s*|\s+)", re.I)
+_NET_SUFFIX = re.compile(r"\s*\(\s*net\s*\)\s*$", re.I)
+_NON_CURRENT = re.compile(r"\bnon current\b")
+_CURRENT = re.compile(r"\bcurrent\b")
+
+
+def match_key(label: str | None) -> str:
+    """The label as rules see it: decoration removed, then lower-cased without punctuation."""
+    s, previous = str(label or ""), None
+    while s != previous:
+        previous = s
+        s = _NET_SUFFIX.sub("", _SIGN_WORD.sub("", _LIST_MARKER.sub("", s)))
+    return label_key(s)
 
 
 @dataclass
@@ -35,6 +57,7 @@ class Rule:
     expand: bool = False
     special: str | None = None
     signed: bool = False
+    section: str | None = None             # "current" / "non_current": only lines printed in that section
 
     def matches(self, key: str) -> bool:
         return any(p.fullmatch(key) for p in self.patterns)
@@ -52,21 +75,24 @@ class Mapping:
     ignore: list[re.Pattern]
     fixed_assets: dict
     checks: list[dict]
+    net_of_gross: dict = field(default_factory=dict)
 
     @classmethod
     def load(cls, path: str | Path = MAPPING_FILE) -> "Mapping":
         d = tomllib.loads(Path(path).read_text(encoding="utf-8"))
         rules = [Rule(r["target"], r["statement"], _compile(r["match"]), r.get("sign", 1), r.get("expand", False),
-                      r.get("special"), r.get("signed", False)) for r in d["rule"]]
+                      r.get("special"), r.get("signed", False), r.get("section")) for r in d["rule"]]
         out = d["output"]
         return cls(TemplateConfig.from_dict(d["template"]), out, rules, _compile(out.get("ignore", [])),
-                   d.get("fixed_assets", {}), d.get("check", []))
+                   d.get("fixed_assets", {}), d.get("check", []), d.get("net_of_gross", {}))
 
-    def rule_for(self, key: str, statement: str, sheet: str | None) -> Rule | None:
+    def rule_for(self, key: str, statement: str, sheet: str | None, section: str | None = None) -> Rule | None:
         for rule in self.rules:
             if rule.statement != statement:
                 continue
             if sheet and statement == "position" and rule.target.split("|")[0].strip() != sheet:
+                continue
+            if rule.section and rule.section != section:
                 continue
             if rule.matches(key):
                 return rule
@@ -93,10 +119,11 @@ class Line:
     amount: float | None
     fiscal_year_from: str | None = None       # "column" or "row_label"
     side: str | None = None
+    section: str | None = None                # balance sheet: "current" / "non_current", from headings
 
     @property
     def key(self) -> str:
-        return label_key(self.label)
+        return match_key(self.label)
 
     def source(self) -> dict:
         return {"document_id": self.document_id, "page_number": self.page_number, "label": self.label,
@@ -125,6 +152,7 @@ class Plan:
     ignored: list[dict]
     notes: list[str]
     lines: dict[str, list[Line]]              # fiscal year -> its source document's lines
+    not_filled: list[dict] = field(default_factory=list)   # years left out on purpose, with the reason
 
 
 # --------------------------------------------------------------------------- reading the case
@@ -147,11 +175,26 @@ def _lines(case: dict, document_id: str, fiscal_year: str | None) -> list[Line]:
 
 
 def _assign_sides(lines: list[Line]) -> None:
-    """Balance-sheet lines above total assets / a liabilities heading are assets."""
-    side = "assets"
+    """Balance-sheet lines above total assets / a liabilities heading are assets. Each line also
+    gets the section its last heading names ("NON-CURRENT ASSETS", "CURRENT LIABILITIES").
+    A "Sources of funds" heading starts the liabilities and net worth side and an "Application of
+    funds" heading the assets side, in whichever order they are printed."""
+    side, section = "assets", None
     for line in lines:
         if line.statement != "position":
             continue
+        if line.row_type == "heading" and (_SOURCES.match(line.key) or _APPLICATION.match(line.key)):
+            side, section = ("liabilities" if _SOURCES.match(line.key) else "assets"), None
+            line.side, line.section = side, section
+            continue
+        if line.row_type == "heading":
+            if _NON_CURRENT.search(line.key):
+                section = "non_current"
+            elif _CURRENT.search(line.key):
+                section = "current"
+            elif _LIABILITY_HEADING.search(line.key) and not re.search(r"financial", line.key):
+                section = None                # e.g. "EQUITY"; "a) Financial liabilities" keeps its section
+        line.section = section
         line.side = side
         if _TOTAL_ASSETS.match(line.key) or (line.row_type == "heading" and _LIABILITY_HEADING.search(line.key)):
             side = "liabilities"
@@ -186,30 +229,55 @@ def _note_tables(lines: list[Line]) -> dict[tuple[int, int], list[Line]]:
 
 def build_plan(case: dict, tmap: TemplateMap, mapping: Mapping) -> Plan:
     notes: list[str] = []
-    periods = [p for p in case["periods"] if _has_figures(case, p)]
+    documents = {d["document_id"]: d for d in case.get("documents", [])}
+    with_figures = [p for p in case["periods"] if _has_figures(case, p)]
+    # A year whose source prints no unit (and none was given at upload) is not filled: a wrong
+    # unit puts every figure off by a factor of 1,000 or 100,000.
+    blocked = []
+    for p in with_figures:
+        doc = documents.get(p["source_document"]) or {}
+        if doc.get("unit_assumed"):
+            name = doc.get("source_file") or p["source_document"]
+            blocked.append({"fiscal_year": p["fiscal_year"], "source_document": p["source_document"],
+                            "reason": f"{name} prints no unit (rupees, thousands, lakhs, ...). Give its unit "
+                                      f"when uploading it, then run the extraction again."})
+    periods = [p for p in with_figures if p["fiscal_year"] not in {b["fiscal_year"] for b in blocked}]
     if len(periods) > len(tmap.value_columns):
         raise ValueError(f"{len(periods)} fiscal years but the template has {len(tmap.value_columns)} columns")
-    skipped = [p["fiscal_year"] for p in case["periods"] if p not in periods]
+    skipped = [p["fiscal_year"] for p in case["periods"] if p not in with_figures]
     if skipped:
         notes.append(f"Fiscal years without figures in their source were left out: {', '.join(skipped)}")
+    notes += [f"FY {b['fiscal_year']} not filled: {b['reason']}" for b in blocked]
     columns = [{"fiscal_year": p["fiscal_year"], "column": col, "basis": p["statement_basis"],
                 "source_document": p["source_document"]} for p, col in zip(periods, tmap.value_columns)]
 
-    plan = Plan(columns, {}, [], [], notes, {})
+    plan = Plan(columns, {}, [], [], notes, {}, blocked)
     slots: dict[str, dict[str, int]] = defaultdict(dict)      # slot target -> label key -> row
     for col in columns:
         lines = _lines(case, col["source_document"], col["fiscal_year"])
         plan.lines[col["fiscal_year"]] = lines
         # Notes with every row (section headings carry no date), filtered by year where used.
         notes_by_table = _note_tables(_lines(case, col["source_document"], None))
-        for line in _face(lines):
+        face = _face(lines)
+        derived = _net_of_gross(face, mapping, plan, col["fiscal_year"])
+        for line in face:
             if any(p.fullmatch(line.key) for p in mapping.ignore):
                 plan.ignored.append({**line.source(), "fiscal_year": col["fiscal_year"], "reason": "ignored by rule"})
+                continue
+            if derived and line is derived[0]:
+                net, gross, target = derived
+                if target is None:
+                    plan.ignored.append({**line.source(), "fiscal_year": col["fiscal_year"],
+                                         "reason": f"net of '{gross.label}' and the printed deductions; "
+                                                   f"compared by the Net sales check, not added"})
+                    continue
+                _place(plan, tmap, mapping, col, Rule(target, "income", []), net, slots, amount=gross.amount - net.amount,
+                       rule_text=f"'{gross.label}' {gross.raw_text} less '{net.label}' {net.raw_text} -> {target}")
                 continue
             sheet = None
             if line.statement == "position":
                 sheet = "Assets" if line.side == "assets" else "Liabilities & NW Recon"
-            rule = mapping.rule_for(line.key, line.statement, sheet)
+            rule = mapping.rule_for(line.key, line.statement, sheet, line.section)
             if rule is None:
                 plan.unmapped.append({**line.source(), "fiscal_year": col["fiscal_year"],
                                       "statement": line.statement, "side": line.side})
@@ -226,6 +294,30 @@ def build_plan(case: dict, tmap: TemplateMap, mapping: Mapping) -> Plan:
                     continue
             _place(plan, tmap, mapping, col, rule, line, slots)
     return plan
+
+
+def _net_of_gross(face: list[Line], mapping: Mapping, plan: Plan, fy: str) -> tuple[Line, Line, str | None] | None:
+    """(net line, gross line, target) when the year's profit and loss prints both gross and net sales.
+    The net line is not added to gross: with no deduction line of its own, gross minus net goes to
+    the deduction row (target); with one (excise printed), target is None and the net line is only
+    checked (the "Net sales" check)."""
+    cfg = mapping.net_of_gross
+    if not cfg:
+        return None
+    gross_p, net_p, target = _compile(cfg["gross"]), _compile(cfg["net"]), cfg["difference_target"]
+    income = [l for l in face if l.statement == "income"]
+    gross = [l for l in income if any(p.fullmatch(l.key) for p in gross_p)]
+    net = [l for l in income if any(p.fullmatch(l.key) for p in net_p)]
+    if len(gross) != 1 or len(net) != 1:
+        return None
+    printed_deduction = [l for l in income if (r := mapping.rule_for(l.key, "income", None)) and r.target == target]
+    if printed_deduction:
+        return net[0], gross[0], None                 # the statement prints its own excise / returns line
+    if net[0].amount > gross[0].amount:
+        plan.notes.append(f"FY {fy}: '{net[0].label}' {net[0].raw_text} is more than '{gross[0].label}' "
+                          f"{gross[0].raw_text}; both entered as printed")
+        return None
+    return net[0], gross[0], target
 
 
 def _has_figures(case: dict, period: dict) -> bool:
@@ -301,8 +393,8 @@ def _expand(line: Line, notes_by_table: dict, mapping: Mapping, sheet: str | Non
     candidates.sort(key=lambda c: c[0])                 # note number agreement first
     parts = []
     for item in candidates[0][1]:
-        item.statement, item.side = line.statement, line.side
-        rule = mapping.rule_for(item.key, line.statement, sheet)
+        item.statement, item.side, item.section = line.statement, line.side, line.section
+        rule = mapping.rule_for(item.key, line.statement, sheet, line.section)
         if rule is None or rule.special:
             return []                                   # one unknown line: keep the face figure
         parts.append((item, rule))

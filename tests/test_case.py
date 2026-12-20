@@ -189,13 +189,13 @@ def test_case_warns_about_different_companies_and_unknown_basis(tmp_path, logo_j
 
 
 def wide_statement(page_basis: str, headers: list[str], rows: list[tuple[str, list[str]]],
-                   company="Rajshree Trading Hub Pvt. Ltd") -> str:
+                   company="Rajshree Trading Hub Pvt. Ltd", unit: str | None = "Amount in NPR") -> str:
     """A balance sheet with any number of year columns."""
     return json.dumps({
         "statement_type": "statement_of_financial_position",
         "statement_title": "Provisional/Projected Balance Sheet", "statement_basis": page_basis,
         "consolidated": None, "company_name": company, "company_details": None,
-        "reporting_periods": headers, "currency": None, "unit": "Amount in NPR",
+        "reporting_periods": headers, "currency": None, "unit": unit,
         "tables": [{"title": "Balance Sheet", "note_number": None, "statement_type": "statement_of_financial_position",
                     "currency": None, "unit": None,
                     "columns": [{"column_index": i, "header": h, "period": None} for i, h in enumerate(headers)],
@@ -260,6 +260,28 @@ def test_a_projected_year_never_beats_a_reported_one(tmp_path, logo_jpeg):
     assert by_year["2082/83"]["source_document"] == "prov"
     assert by_year["2082/83"]["alternatives"][0]["statement_basis"] == "projected"
     assert by_year["2083/84"]["source_document"] == "proj"
+
+
+@pytest.mark.parametrize("printed,given,mult,source,warned", [
+    (None, None, 1, "assumed", "none given at upload"),
+    (None, 100_000, 100_000, "given_at_upload", None),             # e.g. a provisional sheet in lakhs
+    ("Amount in NPR", 100_000, 1, "printed", "differs from the printed unit"),   # printed unit wins
+    ("Amount in NPR", None, 1, "printed", None),
+])
+def test_unit_given_at_upload_fills_only_a_missing_unit(tmp_path, logo_jpeg, printed, given, mult, source, warned):
+    doc_dir, client = make_doc(tmp_path, logo_jpeg, "pp",
+                               wide_statement("provisional", PROV_PROJ_HEADERS, PROV_PROJ_ROWS, unit=printed))
+    from extraction import run_extraction
+    extracted = run_extraction(doc_dir, SETTINGS, CONFIG, client=client, unit_override=given)
+    profile = extracted["document_profile"]
+    assert (profile["unit_multiplier"], profile["unit_source"]) == (mult, source)
+    assert profile["unit_assumed"] == (source == "assumed")
+    if warned:
+        assert any(warned in w for w in profile["warnings"])
+    else:
+        assert not any("unit" in w for w in profile["warnings"])
+    cell = next(c for c in extracted["cells"] if c["row_label"] == "Total Assets" and c["fiscal_year"] == "2082/83")
+    assert cell["amount"] == pytest.approx(450_000 * mult)
 
 
 def test_cli_rejects_pages_with_several_documents(tmp_path):

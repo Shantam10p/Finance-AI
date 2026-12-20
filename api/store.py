@@ -103,6 +103,13 @@ class Store:
     def extracted(self, document_id: str) -> dict | None:
         return read_json(self.document_dir(document_id) / "extraction" / "extracted_document.json")
 
+    def document_settings(self, document_id: str) -> dict:
+        """What a person told us about a document (e.g. its unit); kept apart from Phase 1 output."""
+        return read_json(self.document_dir(document_id) / "settings.json") or {}
+
+    def save_document_settings(self, document_id: str, settings: dict) -> None:
+        write_json(self.document_dir(document_id) / "settings.json", settings)
+
     def document_ids(self) -> list[str]:
         return sorted(p.name for p in self.documents.iterdir()
                       if DOCUMENT_ID.match(p.name) and (p / "manifest.json").is_file())

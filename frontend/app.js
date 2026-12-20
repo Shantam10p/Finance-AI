@@ -53,29 +53,49 @@ function uploadWithProgress(form, onProgress, onSent) {
 }
 
 // ---------------------------------------------------------------- files
+// Unit of a document that prints none. "" = as printed; a printed unit always wins on the server.
+const UNITS = [["", "Unit: as printed"], ["rupees", "Rupees"], ["thousands", "Thousands ('000)"],
+               ["lakhs", "Lakhs"], ["millions", "Millions"], ["crores", "Crores"]];
+
 function addFiles(list) {
   for (const file of list) {
     const isPdf = file.type === "application/pdf" || file.name.toLowerCase().endsWith(".pdf");
-    const known = state.files.some((f) => f.name === file.name && f.size === file.size);
-    if (isPdf && !known) state.files.push(file);
+    const known = state.files.some((f) => f.file.name === file.name && f.file.size === file.size);
+    if (isPdf && !known) state.files.push({ file, unit: "" });
   }
   renderFiles();
 }
 
+function unitSelect(entry) {
+  const select = document.createElement("select");
+  select.className = "unit";
+  select.title = "Only needed when the document does not print its unit (e.g. a provisional sheet in lakhs)";
+  for (const [value, label] of UNITS) {
+    const option = document.createElement("option");
+    option.value = value;
+    option.textContent = label;
+    select.append(option);
+  }
+  select.value = entry.unit;
+  select.onchange = () => { entry.unit = select.value; };
+  return select;
+}
+
 function renderFiles() {
-  $("file-list").replaceChildren(...state.files.map((file, i) => {
+  $("file-list").replaceChildren(...state.files.map((entry, i) => {
     const li = document.createElement("li");
     const name = document.createElement("span");
-    name.textContent = file.name;
+    name.className = "name";
+    name.textContent = entry.file.name;
     const size = document.createElement("span");
     size.className = "size";
-    size.textContent = mb(file.size);
+    size.textContent = mb(entry.file.size);
     const remove = document.createElement("button");
     remove.type = "button";
     remove.title = "Remove";
     remove.textContent = "×";
     remove.onclick = () => { state.files.splice(i, 1); renderFiles(); };
-    li.append(name, size, remove);
+    li.append(name, size, unitSelect(entry), remove);
     return li;
   }));
   $("start").disabled = state.files.length === 0;
@@ -150,11 +170,11 @@ async function start() {
   state.clock = setInterval(renderDetail, 1000);
 
   const n = state.files.length;
-  const label = n === 1 ? state.files[0].name : `${n} documents`;
+  const label = n === 1 ? state.files[0].file.name : `${n} documents`;
   setProgress(0, `Uploading ${label}`, { step: "upload" });
 
   const form = new FormData();
-  state.files.forEach((file) => form.append("files", file));
+  state.files.forEach((entry) => { form.append("files", entry.file); form.append("units", entry.unit); });
   form.append("extract", "true");
   try {
     const ingestion = await uploadWithProgress(
@@ -227,10 +247,12 @@ function showResult(job) {
   const r = job.result;
   const sheet = r.spreadsheet;
   const checks = sheet.checks || {};
-  const toReview = (checks.mismatch || 0) + sheet.unmapped_lines + r.conflicts;
+  const notFilled = sheet.years_not_filled || [];
+  const toReview = (checks.mismatch || 0) + sheet.unmapped_lines + r.conflicts + notFilled.length;
   const rows = [
     ["Company", r.company_name || "Not stated"],
     ["Fiscal years", sheet.columns.map((c) => `FY ${c.fiscal_year} (${BASIS[c.basis] || c.basis})`).join(", ")],
+    ...notFilled.map((y) => [`FY ${y.fiscal_year}`, `Not filled: ${y.reason}`]),
     ["Figures entered", String(sheet.cells_written)],
     ["Checks passed", `${checks.ok || 0} of ${Object.values(checks).reduce((a, b) => a + b, 0)}`],
     ["Status", toReview ? `${toReview} point(s) to review on the Review sheet` : "No open points"],
@@ -247,6 +269,9 @@ function showResult(job) {
       badge.className = `badge ${toReview ? "warn" : "ok"}`;
       badge.textContent = value;
       dd.append(badge);
+    } else if (value.startsWith("Not filled: ")) {
+      dd.className = "warn-text";
+      dd.textContent = value;
     } else {
       dd.textContent = value;
     }

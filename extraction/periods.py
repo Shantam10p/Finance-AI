@@ -159,6 +159,10 @@ _CURRENCY_WORDS = (
 )
 
 
+# Units a person can give for a document that prints none (e.g. a provisional sheet in lakhs).
+UNIT_CHOICES = {"rupees": 1, "thousands": 1_000, "lakhs": 100_000, "millions": 1_000_000, "crores": 10_000_000}
+
+
 def unit_multiplier(text: str | None) -> int | None:
     """Scale stated in a unit or header text: 1 for plain currency, 1000 for '000, etc."""
     if not text:

@@ -131,11 +131,13 @@ def _classify(ws, cfg: TemplateConfig, cols: list[int]) -> SheetMap:
         if n_ref * 2 > len(cols):
             calculated.add(r)
             inputs.update((r, c) for c, v in zip(cols, values) if not is_formula(v))
-            first = values[0]
-            m = _SUM_RANGE.match(first) if isinstance(first, str) else None
-            if m:
-                lo, hi = int(m.group(2)), int(m.group(4))
-                ranges[r] = (lo, hi)
+            # A slot must be added up in every column: the bank's workbook has totals whose range
+            # differs between columns (e.g. rows 37-41 in the first year, 37-40 in later years).
+            spans = [(int(m.group(2)), int(m.group(4))) for v in values
+                     if isinstance(v, str) and (m := _SUM_RANGE.match(v))]
+            if spans:
+                ranges[r] = (min(s[0] for s in spans), max(s[1] for s in spans))   # widest: labels to clear
+                lo, hi = max(s[0] for s in spans), min(s[1] for s in spans)       # narrowest: rows to fill
                 slots[r] = [rr for rr in range(lo, hi + 1) if blank(ws.cell(rr, label_col).value)]
         else:
             inputs.update((r, c) for c in cols)

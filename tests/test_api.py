@@ -244,6 +244,48 @@ def test_upload_with_extract_produces_the_spreadsheet(tmp_path, pdfs):
         assert all(c["fiscal_year"] == "2081/82" and c["selected"] for c in cells["items"])
 
 
+def test_unit_given_at_upload_for_a_document_that_prints_none(tmp_path, pdfs):
+    no_unit = json.loads(PROVISIONAL)                     # a provisional sheet with no unit anywhere
+    no_unit.update(unit=None, currency=None)
+    no_unit["tables"][0].update(unit=None, currency=None)
+    no_unit = json.dumps(no_unit)
+
+    def model(prompt: str) -> str:
+        if "page two" in prompt:
+            return narrative_json()
+        return AUDITED if "AUDITED-MARKER" in prompt else no_unit
+
+    files = lambda: [("files", (name, io.BytesIO(data), PDF)) for name, data in pdfs.items()]
+    with make_client(tmp_path, client_factory=lambda: FakeClient(default=model)) as client:
+        r = client.post("/v1/ingestions", headers=AUTH, data={"units": ["lakhs"]}, files=files())
+        assert r.status_code == 422 and r.json()["code"] == "units_mismatch"
+        r = client.post("/v1/ingestions", headers=AUTH, data={"units": ["", "furlongs"]}, files=files())
+        assert r.status_code == 422 and r.json()["code"] == "unknown_unit"
+
+        # No unit printed and none given: the provisional year is left out, and says why.
+        sheet = upload(client, pdfs, extract=True).json()["extraction"]["result"]["spreadsheet"]
+        assert [c["fiscal_year"] for c in sheet["columns"]] == ["2081/82"]
+        assert [y["fiscal_year"] for y in sheet["years_not_filled"]] == ["2082/83"]
+        assert "provisional.pdf prints no unit" in sheet["years_not_filled"][0]["reason"]
+
+        # The same files again with the provisional's unit: every year is filled, in thousands.
+        r = client.post("/v1/ingestions", headers=AUTH, data={"extract": "true", "units": ["", "lakhs"]}, files=files())
+        assert r.status_code == 201, r.text
+        body = r.json()
+        assert [d["unit"] for d in body["documents"]] == [None, "lakhs"]
+        result = body["extraction"]["result"]["spreadsheet"]
+        assert [c["fiscal_year"] for c in result["columns"]] == ["2081/82", "2082/83"]
+        assert result["years_not_filled"] == []
+        provisional = client.get(f"/v1/documents/{body['documents'][1]['document_id']}", headers=AUTH).json()
+        assert provisional["extraction"]["unit_source"] == "given_at_upload"
+        assert provisional["extraction"]["unit_multiplier"] == 100_000
+        ext = body["extraction"]["extraction_id"]
+        wb = openpyxl.load_workbook(io.BytesIO(client.get(f"/v1/extractions/{ext}/spreadsheet", headers=AUTH).content))
+        assets = wb["Assets"]
+        cash_row = next(r for r in range(1, assets.max_row + 1) if assets.cell(r, 2).value == "Cash+Liquid Investments")
+        assert assets.cell(cash_row, 5).value == 12_000_000          # 120,000 lakhs = 12,000,000 thousands
+
+
 def test_extraction_job_runs_in_the_background(tmp_path, pdfs):
     with make_client(tmp_path, workers=1) as client:
         ingestion = upload(client, pdfs).json()

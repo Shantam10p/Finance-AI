@@ -21,6 +21,7 @@ from fastapi import UploadFile
 
 from extraction import ExtractionConfig, GeminiSettings, build_case, run_extraction
 from extraction.gemini import GeminiCallError, GeminiConfigError
+from extraction.periods import UNIT_CHOICES
 from extraction.pipeline import Phase1OutputError
 from ingestion import DocumentValidationError, PipelineConfig, process_document
 from ingestion.manifest import write_manifest
@@ -86,6 +87,17 @@ def ingest_file(store: Store, received: dict, config: PipelineConfig | None = No
         return manifest, True
 
 
+def set_document_unit(store: Store, document_id: str, unit: str | None) -> None:
+    """Record the unit a person gave for a document ("lakhs", ...); None or "" = as printed."""
+    with store.lock(document_id):
+        settings = store.document_settings(document_id)
+        if unit:
+            settings["unit"] = unit
+        else:
+            settings.pop("unit", None)
+        store.save_document_settings(document_id, settings)
+
+
 def document_view(store: Store, manifest: dict) -> dict:
     document_id = manifest["document_id"]
     extracted = store.extracted(document_id)
@@ -104,7 +116,10 @@ def document_view(store: Store, manifest: dict) -> dict:
             "company_name": profile.get("company_name"),
             "statement_basis": profile.get("statement_basis"),
             "fiscal_years": profile.get("fiscal_years", []),
+            "year_basis": profile.get("year_basis") or {},
             "currency": profile.get("currency"),
+            "unit_multiplier": profile.get("unit_multiplier"),
+            "unit_source": profile.get("unit_source"),
         }
     return {
         "document_id": document_id,
@@ -116,6 +131,7 @@ def document_view(store: Store, manifest: dict) -> dict:
         "page_type_counts": manifest.get("page_type_counts", {}),
         "warnings": manifest.get("warnings", []),
         "created_at": manifest.get("created_at"),
+        "unit": store.document_settings(document_id).get("unit"),
         "extraction": extraction,
         "links": {"self": f"/v1/documents/{document_id}"},
     }
@@ -253,10 +269,11 @@ class ExtractionJobs:
                                    current_document_pages=event["total"])
 
                 doc_dir = self.store.document_dir(document_id)
+                unit = UNIT_CHOICES.get(self.store.document_settings(document_id).get("unit"))
                 with self.store.lock(document_id):     # two jobs never write the same page cache at once
                     doc = run_extraction(doc_dir, settings, self.extraction_config, client=client,
                                          dry_run=req["dry_run"], pages=set(req["pages"]) if req["pages"] else None,
-                                         force=req["force"], progress=on_page)
+                                         force=req["force"], progress=on_page, unit_override=unit)
                 documents.append((doc_dir, doc))
                 with self._lock:
                     job["documents"].append(_document_result(doc))
@@ -344,6 +361,7 @@ def _result(case: dict, report: dict, job: dict) -> dict:
             "cells_written": report["cells_written"],
             "checks": dict(checks),
             "unmapped_lines": len(report["unmapped"]),
+            "years_not_filled": report.get("years_not_filled", []),
             "download_url": f"/v1/extractions/{ext_id}/spreadsheet",
         },
         "estimated_cost_usd": round(sum(costs), 6) if costs else None,

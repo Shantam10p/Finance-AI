@@ -36,7 +36,12 @@ class DocumentExtraction(_Out):
     company_name: str | None
     statement_basis: str | None
     fiscal_years: list[str]
+    year_basis: dict[str, str] = Field(default_factory=dict,
+                                       description="Statement basis per fiscal year, e.g. {\"2083/84\": \"projected\"}.")
     currency: str | None
+    unit_multiplier: int | None = None
+    unit_source: str | None = Field(None, description="printed, given_at_upload or assumed (assumed years "
+                                                      "are not filled into the spreadsheet).")
 
 
 class Document(_Out):
@@ -49,6 +54,8 @@ class Document(_Out):
     page_type_counts: dict[str, int]
     warnings: list[Any]
     created_at: str | None
+    unit: str | None = Field(None, description="Unit given at upload for a document that prints none "
+                                               "(rupees, thousands, lakhs, millions, crores).")
     extraction: DocumentExtraction | None = Field(description="Latest extraction of this document, if any.")
     links: dict[str, str]
 

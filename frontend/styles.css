@@ -44,7 +44,11 @@ main { max-width: 44rem; margin: 2rem auto; padding: 0 1rem; display: grid; gap:
   display: flex; justify-content: space-between; align-items: center;
   padding: 0.5rem 0.75rem; border: 1px solid var(--line); border-radius: 6px; font-size: 0.9rem;
 }
-.file-list .size { color: var(--muted); margin-left: auto; margin-right: 0.75rem; }
+.file-list .name { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.file-list .size { color: var(--muted); margin-left: auto; margin-right: 0.75rem; white-space: nowrap; }
+.file-list .unit { font: inherit; font-size: 0.85rem; padding: 0.2rem 0.35rem; margin-right: 0.5rem;
+  border: 1px solid var(--line); border-radius: 4px; background: #fff; }
+.warn-text { color: var(--warn); }
 .file-list button { border: none; background: none; color: var(--muted); cursor: pointer; font-size: 1rem; }
 
 button {

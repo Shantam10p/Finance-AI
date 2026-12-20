@@ -93,8 +93,10 @@ def fill_spreadsheet(case: dict, output_path: str | Path, template_path: str | P
     report = {
         "output": str(output_path),
         "template": str(template_path),
-        "status": "needs_review" if failed or plan.unmapped or case.get("conflicts") else "completed",
+        "status": ("needs_review" if failed or plan.unmapped or case.get("conflicts") or plan.not_filled
+                   else "completed"),
         "columns": plan.columns,
+        "years_not_filled": plan.not_filled,
         "cells_written": written,
         "checks": checks,
         "unmapped": plan.unmapped,

@@ -88,6 +88,7 @@ def build_case(documents: list[tuple[Path, dict]], case_id: str | None, output_r
             "currency": profile.get("currency"),
             "unit_multiplier": profile.get("unit_multiplier"),
             "unit_assumed": profile.get("unit_assumed"),
+            "unit_source": profile.get("unit_source"),
             "fiscal_years": profile.get("fiscal_years", []),
             "year_basis": profile.get("year_basis") or {},
             "current_fiscal_year": profile.get("current_fiscal_year"),

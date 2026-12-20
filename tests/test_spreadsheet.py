@@ -198,7 +198,7 @@ def test_fill_places_figures_in_thousands(filled):
     assert pl["C34"].value == 250                                         # administrative + other expenses
     assert (pl["C23"].value, pl["C41"].value, pl["C49"].value) == (60, 40, 50)
     assert (assets["C28"].value, assets["C31"].value, assets["C34"].value) == (600, 500, -100)  # fixed-asset note
-    assert assets["C12"].value == 200                                     # inventories, no note: raw materials
+    assert assets["C14"].value == 200 and assets["C12"].value is None     # inventories, no note: finished goods
     assert liab["C14"].value == 50                                        # "Deposits" on the liabilities side
     assert (liab["C23"].value, liab["C10"].value, liab["C45"].value, liab["C50"].value) == (400, 150, 900, 100)
     # Provisional year.
@@ -260,6 +260,187 @@ def test_unknown_line_is_reported_not_dropped(tmp_path):
     assert report["status"] == "needs_review"
     review = [c.value for r in openpyxl.load_workbook(report["output"])["Review"].iter_rows() for c in r]
     assert "Crypto trading gains" in review
+
+
+@pytest.mark.parametrize("label,key", [
+    ("a) Property, plant and equipment", "property plant and equipment"),
+    ("Less: cost of goods sold", "cost of goods sold"),
+    ("e) Deferred tax assets (net)", "deferred tax assets"),
+    ("(ii) Trade payables", "trade payables"),
+    ("3.2 Revenue from operations", "revenue from operations"),
+    ("b) Less: excise duties", "excise duties"),
+    ("Cash and cash equivalents", "cash and cash equivalents"),
+    ("Lessor deposits", "lessor deposits"),                  # "less" only as a whole word
+    ("Additional paid-in capital", "additional paid in capital"),
+])
+def test_match_key_drops_printed_decoration(label, key):
+    from spreadsheet.mapper import match_key
+    assert match_key(label) == key
+
+
+def cg_style_case() -> dict:
+    """A statement printed like the CG Electronics audited report: list letters, "Less:",
+    "(net)", a typo in the revenue label and borrowings under current liabilities."""
+    aud = _Doc("aud")
+    aud.statement(1, SFP, "2081/82", [
+        ("ASSETS", None, "heading"), ("NON-CURRENT ASSETS", None, "heading"),
+        ("c) Investments in associates", 15_000), ("d) Investments in equity instruments", 46_000),
+        ("e) Deferred tax assets (net)", 1_000), ("Total non-current assets", 62_000, "total"),
+        ("CURRENT ASSETS", None, "heading"), ("a) Inventories", 160_000), ("Trade receivable", 170_000),
+        ("Cash and cash equivalent", 28_000), ("c) Other current assets", 10_000),
+        ("Total current assets", 368_000, "total"), ("TOTAL ASSETS", 430_000, "total"),
+        ("EQUITY AND LIABILITIES", None, "heading"), ("EQUITY", None, "heading"),
+        ("Share capital", 139_000), ("Reserve and surplus", 100_000),
+        ("NON-CURRENT LIABILITIES", None, "heading"), ("a) Other non-current liabilities", 17_000),
+        ("CURRENT LIABILITIES", None, "heading"), ("a) Financial liabilities", None, "heading"),
+        ("Borrowings", 133_000), ("Trade payables", 16_000), ("Other financial liabilities", 8_000),
+        ("b) Other current liabilities", 17_000),
+        ("TOTAL EQUITY AND LIABILITIES", 430_000, "total")])
+    aud.statement(2, PNL, "2081/82", [
+        ("Revenue form operations", 782_000), ("Less: excise duties", 79_000),
+        ("Less: cost of goods sold", 475_000), ("Less: manufacturing expenses", 4_000),
+        ("Gross profit", 224_000, "subtotal"), ("Profit for the year", 224_000, "total")])
+    return {"case_id": "cg", "company_name": "Example Pvt. Ltd.", "warnings": [], "conflicts": [],
+            "documents": [{"document_id": "aud", "consolidated": None, "currency": "NPR"}],
+            "periods": [{"fiscal_year": "2081/82", "source_document": "aud", "statement_basis": "audited",
+                         "role": "current", "alternatives": []}],
+            "cells": aud.cells}
+
+
+def test_cg_style_labels_are_all_placed(tmp_path):
+    report = fill_spreadsheet(cg_style_case(), tmp_path / "cg.xlsx")
+    assert report["unmapped"] == []
+    wb = openpyxl.load_workbook(report["output"])
+    pl, assets, liab = wb[PL], wb[ASSETS], wb[LIAB]
+    assert (pl["C8"].value, pl["C9"].value, pl["C11"].value, pl["C13"].value) == (782, 79, 475, 4)
+    assert assets["C14"].value == 160                                     # inventories: finished goods
+    assert assets["C19"].value == 10                                      # other current assets: advances
+    assert assets["C10"].value == 170                                     # trade receivable only
+    other_nca = {assets[f"B{r}"].value: assets[f"C{r}"].value for r in range(37, 42) if assets[f"B{r}"].value}
+    assert other_nca == {"c) Investments in associates": 15, "d) Investments in equity instruments": 46,
+                         "e) Deferred tax assets (net)": 1}
+    assert liab["C8"].value == 133 and liab["C23"].value is None          # current borrowings: short-term debt
+    assert liab["C18"].value == 8 + 17                                    # other financial + other current
+
+
+def test_borrowings_under_non_current_liabilities_are_term_loans(tmp_path):
+    case = cg_style_case()
+    labels = [c["row_label"] for c in case["cells"]]
+    # Move "Borrowings" up under the NON-CURRENT LIABILITIES heading.
+    borrowings = case["cells"].pop(labels.index("Borrowings"))
+    at = labels.index("NON-CURRENT LIABILITIES") + 1
+    case["cells"].insert(at, borrowings)
+    for i, c in enumerate(case["cells"]):
+        if c["page_number"] == 1:
+            c["row_index"] = i
+    wb = openpyxl.load_workbook(fill_spreadsheet(case, tmp_path / "x.xlsx")["output"])
+    assert wb[LIAB]["C23"].value == 133 and wb[LIAB]["C8"].value is None
+
+
+def sources_and_application_case(pnl_rows=None) -> dict:
+    """A provisional statement printed like the CG Electronics one: "Source of fund" first, then
+    "Application of fund" with current liabilities deducted, and both gross and net sales."""
+    prov = _Doc("prov")
+    prov.statement(1, SFP, "2082/83", [
+        ("Source of fund:", None, "heading"), ("Share Capital", 139_500_000),
+        ("Reserve fund & Accumulated profit", 220_500_000), ("Total Source of Fund", 360_000_000, "total"),
+        ("Application of Fund:", None, "heading"), ("Non Current Assets After Depreciation", 163_600_000),
+        ("Investment", 62_000_000), ("Current Assets, Deposit & Advance", None, "heading"),
+        ("Inventories", 199_500_000), ("Receivables", 266_000_000), ("Deposit / Advance", 28_000_000),
+        ("Cash & Bank Balance", 66_000_000), ("Total current assets (A )", 559_500_000, "subtotal"),
+        ("Less : Current Liabilities & Provisions", None, "heading"), ("Sundry creditors", 22_000_000),
+        ("Other liabilities/Provision", 52_800_000), ("Short term Loan", 350_300_000),
+        ("Total Current Liabilities (B )", 425_100_000, "subtotal"),
+        ("Net Current Assets ( A - B )", 134_400_000, "subtotal"),
+        ("Total Application of fund", 360_000_000, "total")])
+    prov.statement(2, PNL, "2082/83", pnl_rows or [
+        ("Gross Sales", 714_500_000), ("Net Sales", 597_500_000), ("Other Non-operating Income", 10_200_000),
+        ("Total Revenue", 607_700_000, "total"), ("Less : Cost of sales", 403_500_000),
+        ("Less: Factory Overhead", 55_300_000), ("Staff bonus", 5_800_000), ("CSR Fund", 400_000)])
+    return {"case_id": "prov", "company_name": "Example Pvt. Ltd.", "warnings": [], "conflicts": [],
+            "documents": [{"document_id": "prov", "consolidated": None, "currency": "NPR"}],
+            "periods": [{"fiscal_year": "2082/83", "source_document": "prov", "statement_basis": "provisional",
+                         "role": "current", "alternatives": []}],
+            "cells": prov.cells}
+
+
+def _cell(wb, tmap, target):
+    sheet, row = tmap.resolve(target)
+    return wb[sheet].cell(row, C).value
+
+
+def test_sources_and_application_of_funds(tmp_path, tmap):
+    report = fill_spreadsheet(sources_and_application_case(), tmp_path / "prov.xlsx")
+    assert report["unmapped"] == []
+    wb = openpyxl.load_workbook(report["output"])
+    expected = {
+        "Liabilities & NW Recon | Equity": 139_500, "Liabilities & NW Recon | Retained Earnings": 220_500,
+        "Liabilities & NW Recon | Trade Creditors": 22_000, "Liabilities & NW Recon | Payables/Provisions": 52_800,
+        "Liabilities & NW Recon | Overdraft and Short Term Debt": 350_300,
+        "Assets | Finished Goods": 199_500, "Assets | Trade Debtors": 266_000, "Assets | Advances": 28_000,
+        "Assets | Cash+Liquid Investments": 66_000, "Assets | Other Equipment": 163_600,
+        "P&L | Gross Sales/Revenue/Income": 714_500, "P&L | Less:Duty/Excise/Commissions": 117_000,
+        "P&L | Other Operating Income": 10_200, "P&L | Cost of Material Consumed/Sales": 403_500,
+        "P&L | Other Direct Costs": 55_300, "P&L | Provision for staff bonus": 5_800,
+        "P&L | Extra-ordinary Expenses": 400,
+    }
+    assert {t: _cell(wb, tmap, t) for t in expected} == expected
+    other_nca = {wb[ASSETS][f"B{r}"].value: wb[ASSETS][f"C{r}"].value for r in range(37, 42) if wb[ASSETS][f"B{r}"].value}
+    assert other_nca == {"Investment": 62_000}
+    checks = {c["check"]: c["status"] for c in report["checks"]}
+    assert checks["Balance sheet balances"] == "ok" and checks["Net sales"] == "ok"
+
+
+def test_application_of_funds_printed_first(tmp_path, tmap):
+    case = sources_and_application_case()
+    bs = [c for c in case["cells"] if c["page_number"] == 1]
+    split = next(i for i, c in enumerate(bs) if c["row_label"].startswith("Application"))
+    reordered = bs[split:] + bs[:split]
+    for i, c in enumerate(reordered):
+        c["row_index"] = i
+    case["cells"] = reordered + [c for c in case["cells"] if c["page_number"] != 1]
+    report = fill_spreadsheet(case, tmp_path / "prov.xlsx")
+    assert report["unmapped"] == []
+    wb = openpyxl.load_workbook(report["output"])
+    assert _cell(wb, tmap, "Liabilities & NW Recon | Equity") == 139_500
+    assert _cell(wb, tmap, "Assets | Trade Debtors") == 266_000
+
+
+def test_net_sales_is_not_added_when_excise_is_printed(tmp_path, tmap):
+    pnl = [("Gross Sales", 714_500_000), ("Less: Excise duty", 117_000_000), ("Net Sales", 597_500_000),
+           ("Less : Cost of sales", 403_500_000)]
+    case = sources_and_application_case(pnl)
+    report = fill_spreadsheet(case, tmp_path / "prov.xlsx")
+    wb = openpyxl.load_workbook(report["output"])
+    assert _cell(wb, tmap, "P&L | Gross Sales/Revenue/Income") == 714_500
+    assert _cell(wb, tmap, "P&L | Less:Duty/Excise/Commissions") == 117_000
+    assert any(i["label"] == "Net Sales" for i in build_plan(case, tmap, MAPPING).ignored)
+
+
+def test_slot_rows_are_only_those_every_column_adds_up(tmap):
+    # The bank's workbook adds rows 37-41 in the first year but 37-40 in later years (fixed in our
+    # master); a row that any year's total leaves out is never offered as a slot.
+    assets = tmap.sheets[ASSETS]
+    parent = assets.row("Other Non Current Assets")
+    assert set(assets.slot_rows[parent]) <= set(range(37, 42))
+    wb = openpyxl.load_workbook(DEFAULT_TEMPLATE)
+    spans = {wb[ASSETS].cell(parent, c).value.split("(")[1].rstrip(")").replace(
+        openpyxl.utils.get_column_letter(c), "") for c in tmap.value_columns}
+    assert spans == {"37:41"}
+
+
+def test_year_without_a_known_unit_is_not_filled(tmp_path):
+    case = make_case()
+    case["documents"][1].update(unit_assumed=True, source_file="Provisional Balance Sheet.pdf")
+    report = fill_spreadsheet(case, tmp_path / "x.xlsx")
+    assert [c["fiscal_year"] for c in report["columns"]] == ["2081/82"]
+    [blocked] = report["years_not_filled"]
+    assert blocked["fiscal_year"] == "2082/83" and "Provisional Balance Sheet.pdf prints no unit" in blocked["reason"]
+    assert report["status"] == "needs_review"
+    wb = openpyxl.load_workbook(report["output"])
+    assert wb[PL]["E4"].value == "NA" and wb[PL]["E8"].value is None
+    review = [c.value for r in wb["Review"].iter_rows() for c in r if c.value]
+    assert any("FY 2082/83 not filled" in str(v) for v in review)
 
 
 def test_rule_pointing_at_a_formula_is_checked_not_written(tmp_path):
